@@ -102,8 +102,8 @@ NSData *BBProcessUMPChunk(NSData *chunk) {
 /* ------------------------------------------------------------------ */
 
 static BOOL BBClassNameMatches(NSString *name) {
-    /* Tightened in 0.2: bare "ump"/"abr" matched every *Dump* class and
-     * *library*/*brightness* name (254 noisy rows in the 0.1 probe). */
+    /* Tightened in 0.2: bare "ump"/"abr" matched every Dump class and
+     * every library/brightness name (254 noisy rows in the 0.1 probe). */
     NSString *lower = [name lowercaseString];
     static const char *needles[] = {
         "sabr", "onesie", "ustream", "hamplayer", "hamabr", "mlabr",
