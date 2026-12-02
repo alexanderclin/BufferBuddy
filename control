@@ -1,6 +1,6 @@
 Package: com.alexanderclin.bufferbuddy
 Name: BufferBuddy
-Version: 0.1.0
+Version: 0.1.1
 Architecture: iphoneos-arm
 Description: Keep a rolling buffer ahead on YouTube: a SABR readahead floor plus a bitrate-aware byte cap.
 Maintainer: Alexander Lin

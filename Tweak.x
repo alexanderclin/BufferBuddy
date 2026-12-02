@@ -143,9 +143,48 @@ static void BBProbeDump(void) {
                                                    attributes:nil
                                                         error:nil];
         NSString *path = [dir stringByAppendingPathComponent:@"probe.txt"];
-        [report writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
-        NSLog(@"[BufferBuddy] probe wrote %@ (%u matched classes)", path, matched);
+        NSError *writeError = nil;
+        [report writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&writeError];
+        /* Redundant copy: if the Documents write fails (or the user opens
+         * the wrong container), the tmp copy is a second place to look. */
+        NSString *tmpPath = [NSTemporaryDirectory()
+            stringByAppendingPathComponent:@"BufferBuddy-probe.txt"];
+        [report writeToFile:tmpPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        NSLog(@"[BufferBuddy] probe wrote %@ (%u matched classes, error: %@); tmp copy %@; home=%@",
+              path, matched, writeError, tmpPath, NSHomeDirectory());
     }
+}
+
+/* Visible load confirmation (0.1.1 diagnostic): if the dylib loads at
+ * all, the user sees this alert — no log tooling needed to tell "loaded"
+ * apart from "probe write failed". Never crashes the host app. */
+static void BBShowLoadedAlert(void) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        @try {
+            UIWindow *window = nil;
+            for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+                if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+                for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+                    if (w.isKeyWindow) { window = w; break; }
+                }
+                if (window) break;
+            }
+            if (!window) return;
+            UIViewController *vc = window.rootViewController;
+            while (vc.presentedViewController) vc = vc.presentedViewController;
+            UIAlertController *alert = [UIAlertController
+                alertControllerWithTitle:@"BufferBuddy loaded"
+                                 message:@"Probe file: Documents/BufferBuddy/probe.txt in this app's data folder (LiveContainer: Open Data Folder)."
+                          preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:@"OK"
+                                                      style:UIAlertActionStyleDefault
+                                                    handler:nil]];
+            [vc presentViewController:alert animated:YES completion:nil];
+        } @catch (NSException *e) {
+            NSLog(@"[BufferBuddy] alert failed: %@", e);
+        }
+    });
 }
 
 /* ------------------------------------------------------------------ */
@@ -167,6 +206,8 @@ static void BBInstallHooks(void) {
 }
 
 %ctor {
+    NSLog(@"[BufferBuddy] ctor running");
+    BBShowLoadedAlert();
     BBRegisterDefaults();
     if ([[NSUserDefaults standardUserDefaults] boolForKey:BBProbeEnabledKey]) {
         /* Class enumeration can take a moment; keep it off the launch path. */
