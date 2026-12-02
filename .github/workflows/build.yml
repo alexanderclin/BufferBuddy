@@ -12,6 +12,9 @@ on:
       - 'BufferBuddy.plist'
       - '.github/workflows/build.yml'
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: macos-latest
@@ -44,3 +47,12 @@ jobs:
           name: BufferBuddy-dylib
           path: out/
           if-no-files-found: error
+
+      # Actions artifact downloads are egress-limited on this account, so
+      # also publish the dylib as a release asset, which downloads freely.
+      - name: Publish dylib to probe-build release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view probe-build >/dev/null 2>&1 || gh release create probe-build --prerelease --title "Probe build (CI)" --notes "Automated Theos build of BufferBuddy for on-device probing. Untested inside the YouTube app."
+          gh release upload probe-build out/BufferBuddy.dylib out/BufferBuddy.plist --clobber
