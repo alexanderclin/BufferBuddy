@@ -4,6 +4,11 @@
  * STATUS: probe + engine only. No production hook is installed yet: the
  * interception point where the iOS YouTube app hands UMP chunks to its
  * native SABR player has not been identified. See docs/PROBE.md.
+ * 0.1 probe (YouTube 21.02.3, iOS 27.2.1) found MLOnesieUMPController
+ * -didReceiveData: and MLABRPolicy -onNextRequestPolicy: as candidates.
+ * 0.2 adds log-only runtime observation of both (probe2.txt) to confirm
+ * what objects they actually receive, using pure ObjC runtime swaps —
+ * still no CydiaSubstrate link, still no mutation of playback data.
  *
  * What IS implemented:
  *  - BBPolicyEngine (BBPolicyEngine.c): the full UMP/NextRequestPolicy
@@ -97,11 +102,18 @@ NSData *BBProcessUMPChunk(NSData *chunk) {
 /* ------------------------------------------------------------------ */
 
 static BOOL BBClassNameMatches(NSString *name) {
+    /* Tightened in 0.2: bare "ump"/"abr" matched every *Dump* class and
+     * *library*/*brightness* name (254 noisy rows in the 0.1 probe). */
     NSString *lower = [name lowercaseString];
-    return [lower containsString:@"sabr"] ||
-           [lower containsString:@"ump"] ||
-           [lower containsString:@"ustream"] ||
-           [lower containsString:@"abr"];
+    static const char *needles[] = {
+        "sabr", "onesie", "ustream", "hamplayer", "hamabr", "mlabr",
+        "mlonesie", "mlserverabr", "mlplatypus", "nextrequestpolicy",
+        "readahead", "umpcontroller", "umpfetcher",
+    };
+    for (size_t i = 0; i < sizeof(needles) / sizeof(needles[0]); i++) {
+        if ([lower containsString:[NSString stringWithUTF8String:needles[i]]]) return YES;
+    }
+    return NO;
 }
 
 static void BBProbeDump(void) {
@@ -122,14 +134,16 @@ static void BBProbeDump(void) {
             unsigned int methodCount = 0;
             Method *methods = class_copyMethodList(classes[i], &methodCount);
             for (unsigned int m = 0; m < methodCount && m < 200; m++) {
-                [report appendFormat:@"  - %@\n",
-                    NSStringFromSelector(method_getName(methods[m]))];
+                [report appendFormat:@"  - %@ [%s]\n",
+                    NSStringFromSelector(method_getName(methods[m])),
+                    method_getTypeEncoding(methods[m]) ?: "?"];
             }
             free(methods);
             Method *classMethods = class_copyMethodList(object_getClass(classes[i]), &methodCount);
             for (unsigned int m = 0; m < methodCount && m < 200; m++) {
-                [report appendFormat:@"  + %@\n",
-                    NSStringFromSelector(method_getName(classMethods[m]))];
+                [report appendFormat:@"  + %@ [%s]\n",
+                    NSStringFromSelector(method_getName(classMethods[m])),
+                    method_getTypeEncoding(classMethods[m]) ?: "?"];
             }
             free(classMethods);
         }
@@ -188,6 +202,134 @@ static void BBShowLoadedAlert(void) {
 }
 
 /* ------------------------------------------------------------------ */
+/* v0.2 observation hooks (log-only, no mutation, pure ObjC runtime — */
+/* no CydiaSubstrate link, so the dylib keeps loading as 0.1 did).    */
+/* Answers the two questions probe.txt could not: what object does    */
+/* didReceiveData: actually receive (raw UMP bytes?), and what class  */
+/* is the argument to onNextRequestPolicy: (mutable policy object?).  */
+/* Only the first 3 invocations of each are logged; everything is     */
+/* forwarded to the original implementation unmodified.              */
+/* ------------------------------------------------------------------ */
+
+static os_unfair_lock BBProbe2Lock = OS_UNFAIR_LOCK_INIT;
+
+static void BBAppendProbe2(NSString *line) {
+    os_unfair_lock_lock(&BBProbe2Lock);
+    @autoreleasepool {
+        NSString *dir = [NSHomeDirectory()
+            stringByAppendingPathComponent:@"Documents/BufferBuddy"];
+        [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                                  withIntermediateDirectories:YES
+                                                   attributes:nil error:nil];
+        NSString *path = [dir stringByAppendingPathComponent:@"probe2.txt"];
+        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+        NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
+        if (fh) {
+            [fh seekToEndOfFile];
+            [fh writeData:data];
+            [fh closeFile];
+        } else {
+            [line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        }
+    }
+    os_unfair_lock_unlock(&BBProbe2Lock);
+}
+
+static IMP BBOrigDidReceiveData = NULL;
+static int BBObsDidReceiveDataCount = 0;
+
+static void BBLogDidReceiveData(id self, SEL _cmd, id arg) {
+    @try {
+        if (BBObsDidReceiveDataCount < 3) {
+            BBObsDidReceiveDataCount++;
+            NSMutableString *line = [NSMutableString stringWithFormat:
+                @"didReceiveData #%d class=%@ ", BBObsDidReceiveDataCount,
+                NSStringFromClass([arg class])];
+            if ([arg isKindOfClass:[NSData class]]) {
+                NSData *d = (NSData *)arg;
+                const uint8_t *bytes = d.bytes;
+                NSUInteger n = d.length < 16 ? d.length : 16;
+                [line appendFormat:@"length=%lu firstBytes=", (unsigned long)d.length];
+                for (NSUInteger i = 0; i < n; i++) [line appendFormat:@"%02x", bytes[i]];
+            } else if ([arg respondsToSelector:@selector(length)]) {
+                [line appendFormat:@"length=%@", [arg valueForKey:@"length"]];
+            }
+            [line appendString:@"\n"];
+            BBAppendProbe2(line);
+        }
+    } @catch (NSException *e) {
+        NSLog(@"[BufferBuddy] didReceiveData log failed: %@", e);
+    }
+    ((void (*)(id, SEL, id))BBOrigDidReceiveData)(self, _cmd, arg);
+}
+
+static IMP BBOrigOnNextRequestPolicy = NULL;
+static int BBObsPolicyCount = 0;
+
+static void BBLogOnNextRequestPolicy(id self, SEL _cmd, id arg) {
+    @try {
+        if (BBObsPolicyCount < 3) {
+            BBObsPolicyCount++;
+            NSMutableString *line = [NSMutableString stringWithFormat:
+                @"onNextRequestPolicy #%d class=%@ methods:\n", BBObsPolicyCount,
+                NSStringFromClass([arg class])];
+            unsigned int mc = 0;
+            Method *methods = class_copyMethodList([arg class], &mc);
+            for (unsigned int i = 0; i < mc && i < 200; i++) {
+                [line appendFormat:@"  - %@ [%s]\n",
+                    NSStringFromSelector(method_getName(methods[i])),
+                    method_getTypeEncoding(methods[i]) ?: "?"];
+            }
+            free(methods);
+            BBAppendProbe2(line);
+        }
+    } @catch (NSException *e) {
+        NSLog(@"[BufferBuddy] onNextRequestPolicy log failed: %@", e);
+    }
+    ((void (*)(id, SEL, id))BBOrigOnNextRequestPolicy)(self, _cmd, arg);
+}
+
+/* Encoding must be: void return, object self, SEL, one object argument
+ * (e.g. "v24@0:8@16" with frame offsets). Anything else: do not hook. */
+static BOOL BBEncodingIsVoidObjectArg(const char *enc) {
+    if (!enc || enc[0] != 'v') return NO;
+    const char *p = enc + 1;
+    while (*p >= '0' && *p <= '9') p++;
+    if (*p != '@') return NO;
+    p++;
+    while (*p >= '0' && *p <= '9') p++;
+    if (*p != ':') return NO;
+    p++;
+    while (*p >= '0' && *p <= '9') p++;
+    return *p == '@';
+}
+
+static void BBInstallObservationHooks(void) {
+    Class umpCtl = NSClassFromString(@"MLOnesieUMPController");
+    if (umpCtl) {
+        Method m = class_getInstanceMethod(umpCtl, @selector(didReceiveData:));
+        if (m && BBEncodingIsVoidObjectArg(method_getTypeEncoding(m))) {
+            BBOrigDidReceiveData = method_setImplementation(m, (IMP)BBLogDidReceiveData);
+            NSLog(@"[BufferBuddy] observing MLOnesieUMPController didReceiveData:");
+        } else {
+            NSLog(@"[BufferBuddy] didReceiveData: hook skipped (encoding: %s)",
+                  m ? method_getTypeEncoding(m) : "(no method)");
+        }
+    }
+    Class policy = NSClassFromString(@"MLABRPolicy");
+    if (policy) {
+        Method m = class_getInstanceMethod(policy, @selector(onNextRequestPolicy:));
+        if (m && BBEncodingIsVoidObjectArg(method_getTypeEncoding(m))) {
+            BBOrigOnNextRequestPolicy = method_setImplementation(m, (IMP)BBLogOnNextRequestPolicy);
+            NSLog(@"[BufferBuddy] observing MLABRPolicy onNextRequestPolicy:");
+        } else {
+            NSLog(@"[BufferBuddy] onNextRequestPolicy: hook skipped (encoding: %s)",
+                  m ? method_getTypeEncoding(m) : "(no method)");
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
 /* Hook installation — TODO pending the probe (docs/PROBE.md).        */
 /* Candidate interception points, in order of preference:            */
 /*  1. The native UMP chunk callback that Morphe hooks on Android     */
@@ -203,6 +345,7 @@ static void BBShowLoadedAlert(void) {
 
 static void BBInstallHooks(void) {
     NSLog(@"[BufferBuddy] loaded (engine v0.1, hooks pending probe — see docs/PROBE.md)");
+    BBInstallObservationHooks();
 }
 
 %ctor {
