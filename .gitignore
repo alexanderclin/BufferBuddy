@@ -1,0 +1,8 @@
+.theos/
+packages/
+*.deb
+*.dylib
+obj/
+tests/test_engine
+tests/test_engine_asan
+.DS_Store

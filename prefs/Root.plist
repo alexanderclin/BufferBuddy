@@ -1,0 +1,191 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>items</key>
+	<array>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>Buffer</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.apple.Preferences</string>
+			<key>key</key>
+			<string>BBEnabled</string>
+			<key>label</key>
+			<string>Enabled</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSListItemsCell</string>
+			<key>default</key>
+			<string>300</string>
+			<key>defaults</key>
+			<string>com.apple.Preferences</string>
+			<key>key</key>
+			<string>BBTargetSeconds</string>
+			<key>label</key>
+			<string>Target buffer</string>
+			<key>validTitles</key>
+			<array>
+				<string>60 seconds</string>
+				<string>2 minutes</string>
+				<string>5 minutes</string>
+				<string>10 minutes</string>
+				<string>15 minutes</string>
+			</array>
+			<key>validValues</key>
+			<array>
+				<string>60</string>
+				<string>120</string>
+				<string>300</string>
+				<string>600</string>
+				<string>900</string>
+			</array>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSListItemsCell</string>
+			<key>default</key>
+			<string>0</string>
+			<key>defaults</key>
+			<string>com.apple.Preferences</string>
+			<key>key</key>
+			<string>BBMemoryCapMB</string>
+			<key>label</key>
+			<string>Memory cap</string>
+			<key>validTitles</key>
+			<array>
+				<string>Auto (100 MB)</string>
+				<string>64 MB</string>
+				<string>128 MB</string>
+				<string>256 MB</string>
+				<string>512 MB</string>
+			</array>
+			<key>validValues</key>
+			<array>
+				<string>0</string>
+				<string>64</string>
+				<string>128</string>
+				<string>256</string>
+				<string>512</string>
+			</array>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>Quality (planned — not wired to the player yet)</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSListItemsCell</string>
+			<key>default</key>
+			<string>0</string>
+			<key>defaults</key>
+			<string>com.apple.Preferences</string>
+			<key>key</key>
+			<string>BBQualityCap</string>
+			<key>label</key>
+			<string>Quality cap while filling</string>
+			<key>validTitles</key>
+			<array>
+				<string>Off</string>
+				<string>1080p</string>
+				<string>720p</string>
+				<string>480p</string>
+				<string>240p</string>
+			</array>
+			<key>validValues</key>
+			<array>
+				<string>0</string>
+				<string>1080</string>
+				<string>720</string>
+				<string>480</string>
+				<string>240</string>
+			</array>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<false/>
+			<key>defaults</key>
+			<string>com.apple.Preferences</string>
+			<key>key</key>
+			<string>BBLockQuality</string>
+			<key>label</key>
+			<string>Lock quality while filling</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>Scope</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.apple.Preferences</string>
+			<key>key</key>
+			<string>BBWifiOnly</string>
+			<key>label</key>
+			<string>Wi-Fi only</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<false/>
+			<key>defaults</key>
+			<string>com.apple.Preferences</string>
+			<key>key</key>
+			<string>BBApplyShorts</string>
+			<key>label</key>
+			<string>Apply to Shorts</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<false/>
+			<key>defaults</key>
+			<string>com.apple.Preferences</string>
+			<key>key</key>
+			<string>BBApplyLive</string>
+			<key>label</key>
+			<string>Apply to livestreams</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>Diagnostics</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.apple.Preferences</string>
+			<key>key</key>
+			<string>BBProbeEnabled</string>
+			<key>label</key>
+			<string>Run class probe on launch</string>
+		</dict>
+	</array>
+	<key>title</key>
+	<string>BufferBuddy</string>
+</dict>
+</plist>
