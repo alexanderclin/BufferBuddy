@@ -160,6 +160,18 @@ size_t bb_ump_write_int(uint64_t value, uint8_t *out) {
 /* State and effective readahead                                      */
 /* ------------------------------------------------------------------ */
 
+size_t bb_ump_part_total_length(const uint8_t *buf, size_t len) {
+    uint64_t part_type = 0;
+    size_t n = bb_ump_read_int(buf, len, &part_type);
+    if (n == 0) return 0;
+    uint64_t part_size = 0;
+    size_t m = bb_ump_read_int(buf + n, len - n, &part_size);
+    if (m == 0) return 0;
+    size_t header_len = n + m;
+    if (part_size > len - header_len) return 0;
+    return header_len + (size_t)part_size;
+}
+
 void bb_state_init(bb_state_t *state) {
     memset(state, 0, sizeof(*state));
 }

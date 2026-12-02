@@ -89,6 +89,13 @@ int64_t bb_effective_readahead_ms(bb_state_t *state,
 size_t bb_ump_read_int(const uint8_t *p, size_t avail, uint64_t *value);
 size_t bb_ump_write_int(uint64_t value, uint8_t *out);
 
+/* Length of the first complete UMP part at buf, including its header.
+ * Returns 0 when buf holds no complete part yet (truncated header or
+ * payload): the caller must hold those bytes for the next chunk
+ * instead of feeding a split part to bb_process_ump, which would pass
+ * it through unrewritten. Never returns a partial length. */
+size_t bb_ump_part_total_length(const uint8_t *buf, size_t len);
+
 #ifdef __cplusplus
 }
 #endif

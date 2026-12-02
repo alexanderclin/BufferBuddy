@@ -398,6 +398,53 @@ static void test_policy_without_targets(void) {
     free(out); free(msg.data); free(in.data);
 }
 
+static void test_part_total_length(void) {
+    /* One complete part: header + payload. */
+    tbuf_t b = {0};
+    uint8_t payload[5] = {1, 2, 3, 4, 5};
+    tb_part(&b, 35, payload, sizeof(payload));
+    CHECK_EQ(bb_ump_part_total_length(b.data, b.len), b.len);
+    free(b.data);
+
+    /* Two parts concatenated: only the first part's length. */
+    tbuf_t two = {0};
+    tb_part(&two, 35, payload, sizeof(payload));
+    uint8_t more[3] = {9, 9, 9};
+    tb_part(&two, 21, more, sizeof(more));
+    CHECK_EQ(bb_ump_part_total_length(two.data, two.len), 2 + sizeof(payload));
+    free(two.data);
+
+    /* Truncated payload: header promises 10, only 3 present. */
+    tbuf_t trunc = {0};
+    tb_ump_int(&trunc, 35);
+    tb_ump_int(&trunc, 10);
+    tb_put(&trunc, payload, 3);
+    CHECK_EQ(bb_ump_part_total_length(trunc.data, trunc.len), 0u);
+    free(trunc.data);
+
+    /* Truncated header: a 2-byte UMP int cut after its first byte. */
+    uint8_t cut_header[1] = {0x80};
+    CHECK_EQ(bb_ump_part_total_length(cut_header, 1), 0u);
+
+    /* Empty buffer. */
+    CHECK_EQ(bb_ump_part_total_length(NULL, 0), 0u);
+
+    /* Zero-length part: total is just the header. */
+    tbuf_t empty = {0};
+    uint8_t dummy = 0;
+    tb_part(&empty, 20, &dummy, 0);
+    CHECK_EQ(bb_ump_part_total_length(empty.data, empty.len), 2u);
+    free(empty.data);
+
+    /* The observed on-device NextRequestPolicy chunk: type 35, 72-byte
+     * payload, 74 bytes total. */
+    tbuf_t obs = {0};
+    uint8_t zeros[72] = {0};
+    tb_part(&obs, 35, zeros, sizeof(zeros));
+    CHECK_EQ(bb_ump_part_total_length(obs.data, obs.len), 74u);
+    free(obs.data);
+}
+
 int main(void) {
     test_ump_codec();
     test_floor_raise_grows_buffer();
@@ -409,6 +456,7 @@ int main(void) {
     test_malformed_fail_open();
     test_multiple_policies_and_disabled();
     test_policy_without_targets();
+    test_part_total_length();
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }
