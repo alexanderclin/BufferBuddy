@@ -1,11 +1,13 @@
 name: Build dylib
 
 on:
+  pull_request:
   workflow_dispatch:
   push:
     branches: [main]
     paths:
       - 'Tweak.x'
+      - 'BBSettings.m'
       - 'BBPolicyEngine.*'
       - 'Makefile'
       - 'control'
@@ -21,6 +23,11 @@ jobs:
     steps:
       - name: Check out
         uses: actions/checkout@v4
+
+      - name: Test policy engine
+        run: |
+          cc -std=c99 -Wall -Wextra -O2 tests/test_engine.c BBPolicyEngine.c -o "$RUNNER_TEMP/test_engine"
+          "$RUNNER_TEMP/test_engine"
 
       - name: Install Theos
         run: |
@@ -51,6 +58,7 @@ jobs:
       # Actions artifact downloads are egress-limited on this account, so
       # also publish the dylib as a release asset, which downloads freely.
       - name: Publish dylib to probe-build release
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

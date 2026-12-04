@@ -1,33 +1,4 @@
-/*
- * Tweak.x — BufferBuddy 0.3.0
- *
- * STATUS: production hook installed (0.3). The probe identified the
- * interception point: MLOnesieUMPController -didReceiveData: hands the
- * native SABR player whole UMP parts (see docs/PROBE.md).
- * 0.1 probe (YouTube 21.02.3, iOS 27.2.1) found MLOnesieUMPController
- * -didReceiveData: and MLABRPolicy -onNextRequestPolicy: as candidates.
- * 0.2 adds log-only runtime observation of both (probe2.txt) to confirm
- * what objects they actually receive, using pure ObjC runtime swaps —
- * still no CydiaSubstrate link, still no mutation of playback data.
- * 0.3 (probe2.txt confirmed OS_dispatch_data UMP parts, type 35 with
- * 60 s targets): the production hook — per-controller reassembly +
- * engine rewrite on didReceiveData:, flush on didCompleteWithError:.
- *
- * What IS implemented:
- *  - BBPolicyEngine (BBPolicyEngine.c): the full UMP/NextRequestPolicy
- *    rewrite, host-tested (see tests/). BBProcessUMPChunk() below is the
- *    integration seam: hand it a chunk, get the rewritten chunk back.
- *  - BBProbe: dumps the ObjC classes/methods that look SABR/UMP-related
- *    to Documents/BufferBuddy/probe.txt so the hook can be found from a
- *    real device instead of guessed from the outside.
- *
- * When the probe identifies the chunk handler, the work is: hook it,
- * call BBProcessUMPChunk() on each chunk before the original code reads
- * it, and wire the quality/scope preferences (currently read but only
- * the floor + byte cap reach the engine). Done in 0.3 for the floor +
- * byte cap; quality/scope/Wi-Fi gating remain preference-layer TODOs.
- */
-
+/* BufferBuddy rewrites complete SABR policy parts before YouTube consumes them. */
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -49,7 +20,7 @@ static void BBRegisterDefaults(void) {
         BBEnabledKey: @YES,
         BBTargetSecondsKey: @300,
         BBMemoryCapMBKey: @0, /* 0 = Auto (100 MiB) */
-        BBProbeEnabledKey: @YES,
+        BBProbeEnabledKey: @NO,
     }];
 }
 
@@ -67,8 +38,7 @@ static bb_settings_t BBSettingsFromPrefs(void) {
 
 /* ------------------------------------------------------------------ */
 /* Integration seam: one UMP chunk in, one UMP chunk out.             */
-/* The future hook calls this on every SABR response chunk before    */
-/* the original implementation reads it. Thread-safe.                  */
+/* The receive hook passes complete media headers and policies here. */
 /* ------------------------------------------------------------------ */
 
 static bb_state_t BBState;
@@ -173,89 +143,22 @@ static void BBProbeDump(void) {
     }
 }
 
-/* Visible load confirmation (0.1.1 diagnostic): if the dylib loads at
- * all, the user sees this alert — no log tooling needed to tell "loaded"
- * apart from "probe write failed". Never crashes the host app. */
-static void BBShowLoadedAlert(void) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        @try {
-            UIWindow *window = nil;
-            for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
-                if (![scene isKindOfClass:[UIWindowScene class]]) continue;
-                for (UIWindow *w in ((UIWindowScene *)scene).windows) {
-                    if (w.isKeyWindow) { window = w; break; }
-                }
-                if (window) break;
-            }
-            if (!window) return;
-            UIViewController *vc = window.rootViewController;
-            while (vc.presentedViewController) vc = vc.presentedViewController;
-            UIAlertController *alert = [UIAlertController
-                alertControllerWithTitle:@"BufferBuddy loaded"
-                                 message:@"Probe file: Documents/BufferBuddy/probe.txt in this app's data folder (LiveContainer: Open Data Folder)."
-                          preferredStyle:UIAlertControllerStyleAlert];
-            [alert addAction:[UIAlertAction actionWithTitle:@"OK"
-                                                      style:UIAlertActionStyleDefault
-                                                    handler:nil]];
-            [vc presentViewController:alert animated:YES completion:nil];
-        } @catch (NSException *e) {
-            NSLog(@"[BufferBuddy] alert failed: %@", e);
-        }
-    });
-}
-
-/* ------------------------------------------------------------------ */
-/* v0.2 observation hooks (log-only, no mutation, pure ObjC runtime — */
-/* no CydiaSubstrate link, so the dylib keeps loading as 0.1 did).    */
-/* Answers the two questions probe.txt could not: what object does    */
-/* didReceiveData: actually receive (raw UMP bytes?), and what class  */
-/* is the argument to onNextRequestPolicy: (mutable policy object?).  */
-/* Only the first 3 invocations of each are logged; everything is     */
-/* forwarded to the original implementation unmodified.              */
-/* ------------------------------------------------------------------ */
-
-static os_unfair_lock BBProbe2Lock = OS_UNFAIR_LOCK_INIT;
-
-static void BBAppendProbe2(NSString *line) {
-    os_unfair_lock_lock(&BBProbe2Lock);
-    @autoreleasepool {
-        NSString *dir = [NSHomeDirectory()
-            stringByAppendingPathComponent:@"Documents/BufferBuddy"];
-        [[NSFileManager defaultManager] createDirectoryAtPath:dir
-                                  withIntermediateDirectories:YES
-                                                   attributes:nil error:nil];
-        NSString *path = [dir stringByAppendingPathComponent:@"probe2.txt"];
-        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
-        NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
-        if (fh) {
-            [fh seekToEndOfFile];
-            [fh writeData:data];
-            [fh closeFile];
-        } else {
-            [line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
-        }
-    }
-    os_unfair_lock_unlock(&BBProbe2Lock);
-}
-
-/* ------------------------------------------------------------------ */
-/* v0.3 production hook: MLOnesieUMPController -didReceiveData:.     */
-/* Chunks arrive as OS_dispatch_data (an NSData subclass) carrying   */
-/* whole UMP parts, but a part may straddle two calls, so bytes are   */
-/* accumulated per controller instance and only complete parts are   */
-/* forwarded — a split part is held, never passed through unrewritten */
-/* (the engine would otherwise copy it verbatim and lose the rewrite).*/
-/* Incomplete tails flush verbatim on didCompleteWithError:. Any      */
-/* exception anywhere forwards the original chunk untouched.         */
-/* ------------------------------------------------------------------ */
-
 static const char BBAssocPendingKey;
 
 static IMP BBOrigDidReceiveData = NULL;
 static IMP BBOrigDidCompleteWithError = NULL;
-static int BBHookChunkCount = 0;
-static int BBHookRewriteCount = 0;
+static NSString *BBLastPolicy;
+static BOOL BBHookInstalled;
+
+NSString *BBPolicyStatus(void) {
+    @synchronized ([NSUserDefaults class]) {
+        return BBLastPolicy ?: (BBHookInstalled ? @"Waiting for a playback policy" : @"Playback hook unavailable");
+    }
+}
+
+static NSString *BBTargetText(int64_t ms) {
+    return ms < 0 ? @"absent" : [NSString stringWithFormat:@"%lld ms", (long long)ms];
+}
 
 static int BBReadVarint(const uint8_t *p, size_t avail, uint64_t *value, size_t *consumed) {
     uint64_t result = 0;
@@ -327,197 +230,119 @@ static void BBPolicyTargets(const uint8_t *p, size_t len,
     }
 }
 
-static void BBHookedDidReceiveData(id self, SEL _cmd, id arg) {
-    NSData *forward = nil;
-    BOOL forwardOriginal = NO;
-    NSMutableData *pending = nil;
-    NSUInteger pendingBefore = 0;
-    @try {
-        if ([arg isKindOfClass:[NSData class]]) {
-            if (BBHookChunkCount < 3) {
-                BBHookChunkCount++;
-                NSData *d = (NSData *)arg;
-                NSMutableString *line = [NSMutableString stringWithFormat:
-                    @"didReceiveData #%d class=%@ ", BBHookChunkCount,
-                    NSStringFromClass([arg class])];
-                const uint8_t *bytes = d.bytes;
-                NSUInteger n = d.length < 16 ? d.length : 16;
-                [line appendFormat:@"length=%lu firstBytes=", (unsigned long)d.length];
-                for (NSUInteger i = 0; i < n; i++) [line appendFormat:@"%02x", bytes[i]];
-                [line appendString:@"\n"];
-                BBAppendProbe2(line);
+// Preserve dispatch_data semantics for the native consumer of these callbacks.
+static id BBDispatchBytes(NSData *data) {
+    return dispatch_data_create(data.bytes, data.length, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+}
+
+static NSData *BBProcessPart(NSData *part) {
+    uint64_t type;
+    const uint8_t *payload;
+    size_t length;
+    if (!BBPartSplit(part, &type, &payload, &length) || (type != 35 && type != 20)) return part;
+    NSData *output = BBProcessUMPChunk(part);
+    if (type == 35) {
+        int64_t beforeA, beforeV, afterA, afterV;
+        BBPolicyTargets(payload, length, &beforeA, &beforeV);
+        if (BBPartSplit(output, &type, &payload, &length)) {
+            BBPolicyTargets(payload, length, &afterA, &afterV);
+            @synchronized ([NSUserDefaults class]) {
+                BBLastPolicy = [NSString stringWithFormat:@"Audio %@ → %@\nVideo %@ → %@",
+                    BBTargetText(beforeA), BBTargetText(afterA), BBTargetText(beforeV), BBTargetText(afterV)];
             }
-            pending = objc_getAssociatedObject(self, &BBAssocPendingKey);
-            if (!pending) {
-                pending = [NSMutableData data];
-                objc_setAssociatedObject(self, &BBAssocPendingKey, pending,
-                                         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    }
+    return output;
+}
+
+static void BBHookedDidReceiveData(id self, SEL cmd, id arg) {
+    void (*receive)(id, SEL, id) = (void (*)(id, SEL, id))BBOrigDidReceiveData;
+    @synchronized (self) {
+        NSData *tail = objc_getAssociatedObject(self, &BBAssocPendingKey);
+        if ((id)tail == NSNull.null) { receive(self, cmd, arg); return; }
+        id forward = nil;
+        @try {
+            if (![arg isKindOfClass:NSData.class]) {
+                // Fall back for the rest of this response if delivery format changes.
+                @throw [NSException exceptionWithName:@"BBUnexpectedData" reason:nil userInfo:nil];
             }
-            @synchronized (pending) {
-                pendingBefore = pending.length;
-                [pending appendData:(NSData *)arg];
-                NSMutableData *out = [NSMutableData data];
-                while (pending.length > 0) {
-                    size_t total = bb_ump_part_total_length(pending.bytes, pending.length);
-                    if (total == 0) break;
-                    NSData *part = [NSData dataWithBytes:pending.bytes length:total];
-                    uint64_t ptype = 0;
-                    const uint8_t *pp = NULL;
-                    size_t plen = 0;
-                    BOOL isPolicy = BBPartSplit(part, &ptype, &pp, &plen) && ptype == 35;
-                    int64_t beforeA = -1, beforeV = -1;
-                    if (isPolicy) BBPolicyTargets(pp, plen, &beforeA, &beforeV);
-                    NSData *rewritten = BBProcessUMPChunk(part);
-                    if (isPolicy && BBHookRewriteCount < 5) {
-                        BBHookRewriteCount++;
-                        int64_t afterA = -1, afterV = -1;
-                        uint64_t ptype2 = 0;
-                        const uint8_t *pp2 = NULL;
-                        size_t plen2 = 0;
-                        if (BBPartSplit(rewritten, &ptype2, &pp2, &plen2) && ptype2 == 35)
-                            BBPolicyTargets(pp2, plen2, &afterA, &afterV);
-                        BBAppendProbe2([NSString stringWithFormat:
-                            @"rewrite #%d audio %lld->%lld video %lld->%lld\n",
-                            BBHookRewriteCount,
-                            (long long)beforeA, (long long)afterA,
-                            (long long)beforeV, (long long)afterV]);
+            NSData *input = arg;
+            if (tail) {
+                NSMutableData *joined = [tail mutableCopy];
+                [joined appendData:input];
+                input = joined;
+            }
+            NSMutableData *out = nil;
+            NSUInteger offset = 0, copied = 0;
+            const uint8_t *bytes = input.bytes;
+            while (offset < input.length) {
+                size_t size = bb_ump_part_total_length(bytes + offset, input.length - offset);
+                if (!size) break;
+                if (bytes[offset] == 20 || bytes[offset] == 35) {
+                    NSData *part = [input subdataWithRange:NSMakeRange(offset, size)];
+                    NSData *result = BBProcessPart(part);
+                    if (![part isEqualToData:result]) {
+                        if (!out) out = [NSMutableData data];
+                        [out appendBytes:bytes + copied length:offset - copied];
+                        [out appendData:result];
+                        copied = offset + size;
                     }
-                    [out appendData:rewritten];
-                    [pending replaceBytesInRange:NSMakeRange(0, total)
-                                        withBytes:NULL length:0];
                 }
-                forward = out;
+                offset += size;
             }
-        } else {
-            forwardOriginal = YES;
+            NSData *nextTail = nil;
+            NSUInteger remaining = input.length - offset;
+            BOOL bypass = remaining > 4 * 1024 * 1024;
+            if (bypass) offset = input.length;
+            else if (remaining) nextTail = [input subdataWithRange:NSMakeRange(offset, remaining)];
+            if (out) {
+                [out appendBytes:bytes + copied length:offset - copied];
+                forward = BBDispatchBytes(out);
+            } else if (!tail && offset == input.length) forward = arg;
+            else if (offset) forward = BBDispatchBytes([input subdataWithRange:NSMakeRange(0, offset)]);
+            objc_setAssociatedObject(self, &BBAssocPendingKey, bypass ? (id)NSNull.null : nextTail,
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        } @catch (NSException *e) {
+            objc_setAssociatedObject(self, &BBAssocPendingKey, NSNull.null, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            if (tail.length) receive(self, cmd, BBDispatchBytes(tail));
+            forward = arg;
         }
-    } @catch (NSException *e) {
-        NSLog(@"[BufferBuddy] hook failed: %@ — forwarding original", e);
-        if (pending) {
-            @try { [pending setLength:pendingBefore]; } @catch (NSException *e2) {}
-        }
-        forwardOriginal = YES;
-    }
-    if (forwardOriginal) {
-        ((void (*)(id, SEL, id))BBOrigDidReceiveData)(self, _cmd, arg);
-    } else if (forward && forward.length > 0) {
-        ((void (*)(id, SEL, id))BBOrigDidReceiveData)(self, _cmd, forward);
-    }
-    /* Empty forward means every byte is held as an incomplete part; it
-     * goes out with the next chunk, or verbatim on completion. */
-}
-
-static void BBHookedDidCompleteWithError(id self, SEL _cmd, id arg) {
-    @try {
-        NSMutableData *pending = objc_getAssociatedObject(self, &BBAssocPendingKey);
-        if (pending.length > 0) {
-            NSData *rest = [pending copy];
-            [pending setLength:0];
-            ((void (*)(id, SEL, id))BBOrigDidReceiveData)(self, _cmd, rest);
-        }
-    } @catch (NSException *e) {
-        NSLog(@"[BufferBuddy] flush failed: %@", e);
-    }
-    ((void (*)(id, SEL, id))BBOrigDidCompleteWithError)(self, _cmd, arg);
-}
-
-static IMP BBOrigOnNextRequestPolicy = NULL;
-static int BBObsPolicyCount = 0;
-
-static void BBLogOnNextRequestPolicy(id self, SEL _cmd, id arg) {
-    @try {
-        if (BBObsPolicyCount < 3) {
-            BBObsPolicyCount++;
-            NSMutableString *line = [NSMutableString stringWithFormat:
-                @"onNextRequestPolicy #%d class=%@ methods:\n", BBObsPolicyCount,
-                NSStringFromClass([arg class])];
-            unsigned int mc = 0;
-            Method *methods = class_copyMethodList([arg class], &mc);
-            for (unsigned int i = 0; i < mc && i < 200; i++) {
-                [line appendFormat:@"  - %@ [%s]\n",
-                    NSStringFromSelector(method_getName(methods[i])),
-                    method_getTypeEncoding(methods[i]) ?: "?"];
-            }
-            free(methods);
-            BBAppendProbe2(line);
-        }
-    } @catch (NSException *e) {
-        NSLog(@"[BufferBuddy] onNextRequestPolicy log failed: %@", e);
-    }
-    ((void (*)(id, SEL, id))BBOrigOnNextRequestPolicy)(self, _cmd, arg);
-}
-
-/* Encoding must be: void return, object self, SEL, one object argument
- * (e.g. "v24@0:8@16" with frame offsets). Anything else: do not hook. */
-static BOOL BBEncodingIsVoidObjectArg(const char *enc) {
-    if (!enc || enc[0] != 'v') return NO;
-    const char *p = enc + 1;
-    while (*p >= '0' && *p <= '9') p++;
-    if (*p != '@') return NO;
-    p++;
-    while (*p >= '0' && *p <= '9') p++;
-    if (*p != ':') return NO;
-    p++;
-    while (*p >= '0' && *p <= '9') p++;
-    return *p == '@';
-}
-
-static void BBInstallProductionHooks(void) {
-    Class umpCtl = NSClassFromString(@"MLOnesieUMPController");
-    if (umpCtl) {
-        Method m = class_getInstanceMethod(umpCtl, @selector(didReceiveData:));
-        if (m && BBEncodingIsVoidObjectArg(method_getTypeEncoding(m))) {
-            BBOrigDidReceiveData = method_setImplementation(m, (IMP)BBHookedDidReceiveData);
-            BBAppendProbe2(@"install didReceiveData: production hook installed\n");
-        } else {
-            BBAppendProbe2([NSString stringWithFormat:
-                @"install didReceiveData: SKIPPED encoding=%s\n",
-                m ? method_getTypeEncoding(m) : "(no method)"]);
-        }
-        Method mc = class_getInstanceMethod(umpCtl, @selector(didCompleteWithError:));
-        if (mc && BBEncodingIsVoidObjectArg(method_getTypeEncoding(mc))) {
-            BBOrigDidCompleteWithError = method_setImplementation(mc, (IMP)BBHookedDidCompleteWithError);
-            BBAppendProbe2(@"install didCompleteWithError: flush hook installed\n");
-        } else {
-            BBAppendProbe2([NSString stringWithFormat:
-                @"install didCompleteWithError: SKIPPED encoding=%s\n",
-                mc ? method_getTypeEncoding(mc) : "(no method)"]);
-        }
-    } else {
-        BBAppendProbe2(@"install didReceiveData: MLOnesieUMPController class not found\n");
-    }
-    Class policy = NSClassFromString(@"MLABRPolicy");
-    if (policy) {
-        Method m = class_getInstanceMethod(policy, @selector(onNextRequestPolicy:));
-        if (m && BBEncodingIsVoidObjectArg(method_getTypeEncoding(m))) {
-            BBOrigOnNextRequestPolicy = method_setImplementation(m, (IMP)BBLogOnNextRequestPolicy);
-            BBAppendProbe2(@"install onNextRequestPolicy: observation installed\n");
-        } else {
-            BBAppendProbe2([NSString stringWithFormat:
-                @"install onNextRequestPolicy: SKIPPED encoding=%s\n",
-                m ? method_getTypeEncoding(m) : "(no method)"]);
-        }
-    } else {
-        BBAppendProbe2(@"install onNextRequestPolicy: MLABRPolicy class not found\n");
+        if (forward) receive(self, cmd, forward);
     }
 }
 
-/* ------------------------------------------------------------------ */
-/* Hook installation (v0.3): the probe confirmed the interception    */
-/* point — MLOnesieUMPController -didReceiveData: receives whole UMP  */
-/* parts, including NextRequestPolicy (type 35) with 60 s targets.    */
-/* The production hook above rewrites those targets to the floor;    */
-/* onNextRequestPolicy: stays log-only observation.                   */
-/* ------------------------------------------------------------------ */
+static void BBHookedDidCompleteWithError(id self, SEL cmd, id error) {
+    @synchronized (self) {
+        NSData *rest = objc_getAssociatedObject(self, &BBAssocPendingKey);
+        objc_setAssociatedObject(self, &BBAssocPendingKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if ((id)rest != NSNull.null && rest.length)
+            ((void (*)(id, SEL, id))BBOrigDidReceiveData)(self, @selector(didReceiveData:), BBDispatchBytes(rest));
+        ((void (*)(id, SEL, id))BBOrigDidCompleteWithError)(self, cmd, error);
+    }
+}
+
+static BOOL BBMatchesCallback(Method method) {
+    if (!method) return NO;
+    NSMethodSignature *sig = [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(method)];
+    return sig.numberOfArguments == 3 && !strcmp(sig.methodReturnType, "v") &&
+           !strcmp([sig getArgumentTypeAtIndex:2], "@");
+}
 
 static void BBInstallHooks(void) {
-    NSLog(@"[BufferBuddy] loaded (engine v0.3, production hook on didReceiveData:)");
-    BBInstallProductionHooks();
+    Class cls = NSClassFromString(@"MLOnesieUMPController");
+    Method receive = class_getInstanceMethod(cls, @selector(didReceiveData:));
+    Method finish = class_getInstanceMethod(cls, @selector(didCompleteWithError:));
+    if (!BBMatchesCallback(receive) || !BBMatchesCallback(finish)) return;
+    BBOrigDidCompleteWithError = method_setImplementation(finish, (IMP)BBHookedDidCompleteWithError);
+    BBOrigDidReceiveData = method_setImplementation(receive, (IMP)BBHookedDidReceiveData);
+    BBHookInstalled = YES;
 }
+
+extern void BBInstallSettings(void);
 
 %ctor {
     NSLog(@"[BufferBuddy] ctor running");
-    BBShowLoadedAlert();
+    BBInstallSettings();
     BBRegisterDefaults();
     if ([[NSUserDefaults standardUserDefaults] boolForKey:BBProbeEnabledKey]) {
         /* Class enumeration can take a moment; keep it off the launch path. */

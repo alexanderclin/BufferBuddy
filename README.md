@@ -8,50 +8,33 @@ a `NextRequestPolicy` telling the player how far ahead to buffer, and
 BufferBuddy raises that target to a floor, capped by a bitrate-aware
 byte limit so high-bitrate video can't blow up the app's memory.
 
-## Status (v0.1.0, Dec 2, 2026)
+## Settings and playback verification
 
-| Piece | State |
-|---|---|
-| Policy engine (`BBPolicyEngine.c`) | Implemented, host-tested: 124 checks, 0 failures, clean under ASan/UBSan. See `tests/`. |
-| Settings UI (`prefs/Root.plist`) | Specified. Theos build unverified (no iOS SDK in this environment). |
-| On-device hook | **Not implemented.** The iOS UMP chunk handler hasn't been identified. v0.1 ships a probe (`docs/PROBE.md`) to find it from a real device instead of guessing. |
-| On-device behavior | **Untested.** Nothing here has run inside the YouTube app yet. |
+Open **YouTube → Settings → General → BufferBuddy**. Enable the tweak, choose
+a target (60–900 seconds) and select an estimated media budget. Automatic
+uses 100 MiB. The budget limits the target using observed bitrates. Actual
+player memory usage and buffered duration depend on YouTube.
 
-The engine is real and the hook is honestly missing — the repo does not
-pretend otherwise. The probe is the next step, and `BBProcessUMPChunk()`
-in `Tweak.x` is the seam the hook will call.
+On YouTube 21.02.3 and iOS 27.2.1, Probe 2 saw a 74-byte callback beginning
+with `23 48 08 e0 d4 03 10 e0 d4 03`. This identifies UMP part 35 with
+a 72-byte payload and 60,000 ms audio and video targets. The tweak processes
+complete policies on this callback, including policies split across callbacks.
 
-## How it works
+To check a build on your device:
 
-1. SABR responses arrive as UMP parts (see `docs/UMP.md`). Part 20
-   (MediaHeader) gives each format's bitrate; part 35
-   (NextRequestPolicy) gives the server's readahead targets.
-2. For each policy part, the effective target is
-   `max(server target, floor)`, capped by the byte limit:
-   `max(10 s, cap_bytes / measured bytes-per-ms)` once a bitrate is
-   known. Raising a target can grow the message (a bigger varint), so
-   the part is rebuilt and its UMP header re-encoded.
-3. Anything the engine cannot parse is returned byte-identical
-   (fail-open): BufferBuddy can never corrupt a response it doesn't
-   understand.
+1. Disable BufferBuddy and play a long, regular video at a fixed quality.
+   Record **Stats for nerds → Buffer health** after one minute of playback.
+2. Enable BufferBuddy, choose 300 seconds, and repeat from the same starting
+   point with the same quality and network on a fresh playback session.
+3. Reopen BufferBuddy. **Last policy this session** shows the latest incoming
+   and outgoing audio and video targets. A change from 60,000 to 300,000 ms
+   confirms a rewrite. Compare buffer health across runs to see how much
+   media YouTube actually retained. A waiting status means this session has
+   yet to deliver a policy through the hook.
 
-This is Morphe's `SabrReadaheadLimit` run in the other direction
-(Morphe only lowers targets, in place). The 120 s Android player-config
-cap is deliberately not ported; whether iOS has an equivalent cap is a
-probe question.
-
-## Settings
-
-| Setting | Default | State |
-|---|---|---|
-| Enabled | on | Live (engine) |
-| Target buffer | 300 s (60/120/300/600/900) | Live (engine) |
-| Memory cap | Auto, 100 MB (64/128/256/512) | Live (engine) |
-| Quality cap while filling | off | Planned — needs a format-selection hook |
-| Lock quality while filling | off | Planned |
-| Wi-Fi only | on | Planned — needs a reachability check at the hook |
-| Apply to Shorts / livestreams | off | Planned — scope check at the hook |
-| Probe on launch | on | Live (v0.1) |
+Morphe's Android [Playback buffer patch](https://github.com/MorpheApp/morphe-patches/blob/main/extensions/youtube/src/main/java/app/morphe/extension/youtube/patches/PlaybackBufferPatch.java)
+scales the player's duration accounting and byte limit. BufferBuddy instead
+uses the iOS SABR policy. On-device buffer growth still needs measurement.
 
 ## Build
 
@@ -68,11 +51,6 @@ cd tests
 cc -std=c99 -Wall -Wextra -O2 -o test_engine test_engine.c ../BBPolicyEngine.c
 ./test_engine
 ```
-
-## Next step
-
-Run the probe — see `docs/PROBE.md` — and paste `probe.txt` into an
-issue. That output decides the hook.
 
 ## Credits
 
