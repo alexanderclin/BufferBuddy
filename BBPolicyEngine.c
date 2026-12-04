@@ -208,7 +208,7 @@ int64_t bb_effective_readahead_ms(bb_state_t *state,
         if (ceiling_ms < bb_min_ms(settings)) ceiling_ms = bb_min_ms(settings);
         if (effective > ceiling_ms) effective = ceiling_ms;
     }
-    return effective;
+    return effective < server_ms ? server_ms : effective;
 }
 
 /* ------------------------------------------------------------------ */
@@ -276,7 +276,7 @@ static void bb_note_media_header(bb_state_t *state, const uint8_t *part,
 /* NextRequestPolicy rewrite                                          */
 /* ------------------------------------------------------------------ */
 
-/* Rebuild one policy message, raising/lowering fields 1 and 2 to the
+/* Rebuild one policy message, raising fields 1 and 2 to the
  * effective readahead. Returns 1 and appends the rebuilt message to out
  * (setting *rewrote if any target value changed), or 0 if the message
  * cannot be parsed, in which case the caller must copy it verbatim. */

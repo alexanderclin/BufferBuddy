@@ -1,8 +1,8 @@
 Package: com.alexanderclin.bufferbuddy
 Name: BufferBuddy
-Version: 0.3.0
+Version: 0.4.0
 Architecture: iphoneos-arm
-Description: Keep a rolling buffer ahead on YouTube: a SABR readahead floor plus a bitrate-aware byte cap.
+Description: Configure YouTube playback buffer targets and collect playback diagnostics.
 Maintainer: Alexander Lin
 Author: Alexander Lin
 Section: Tweaks

@@ -1,74 +1,72 @@
-/*
- * Tweak.x — BufferBuddy 0.3.0
- *
- * STATUS: production hook installed (0.3). The probe identified the
- * interception point: MLOnesieUMPController -didReceiveData: hands the
- * native SABR player whole UMP parts (see docs/PROBE.md).
- * 0.1 probe (YouTube 21.02.3, iOS 27.2.1) found MLOnesieUMPController
- * -didReceiveData: and MLABRPolicy -onNextRequestPolicy: as candidates.
- * 0.2 adds log-only runtime observation of both (probe2.txt) to confirm
- * what objects they actually receive, using pure ObjC runtime swaps —
- * still no CydiaSubstrate link, still no mutation of playback data.
- * 0.3 (probe2.txt confirmed OS_dispatch_data UMP parts, type 35 with
- * 60 s targets): the production hook — per-controller reassembly +
- * engine rewrite on didReceiveData:, flush on didCompleteWithError:.
- *
- * What IS implemented:
- *  - BBPolicyEngine (BBPolicyEngine.c): the full UMP/NextRequestPolicy
- *    rewrite, host-tested (see tests/). BBProcessUMPChunk() below is the
- *    integration seam: hand it a chunk, get the rewritten chunk back.
- *  - BBProbe: dumps the ObjC classes/methods that look SABR/UMP-related
- *    to Documents/BufferBuddy/probe.txt so the hook can be found from a
- *    real device instead of guessed from the outside.
- *
- * When the probe identifies the chunk handler, the work is: hook it,
- * call BBProcessUMPChunk() on each chunk before the original code reads
- * it, and wire the quality/scope preferences (currently read but only
- * the floor + byte cap reach the engine). Done in 0.3 for the floor +
- * byte cap; quality/scope/Wi-Fi gating remain preference-layer TODOs.
- */
-
+/* BufferBuddy rewrites complete SABR policy parts before YouTube consumes them. */
 #import <Foundation/Foundation.h>
+#import <CoreMedia/CoreMedia.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <os/lock.h>
 
 #import "BBPolicyEngine.h"
+#import "BBPreferences.h"
 
 /* ------------------------------------------------------------------ */
 /* Preferences (NSUserDefaults, keys shared with prefs/Root.plist)    */
 /* ------------------------------------------------------------------ */
 
 static NSString *const BBEnabledKey = @"BBEnabled";
-static NSString *const BBTargetSecondsKey = @"BBTargetSeconds";
-static NSString *const BBMemoryCapMBKey = @"BBMemoryCapMB";
+NSString *const BBPresetKey = @"BBPlaybackBufferPreset";
+NSString *const BBTargetSecondsKey = @"BBTargetSeconds";
+NSString *const BBMemoryCapMBKey = @"BBMemoryCapMB";
 static NSString *const BBProbeEnabledKey = @"BBProbeEnabled";
 
+const BBBufferLimits BBPresetLimits[BBPresetCount] = {
+    [BBPresetLow] = {90, 64},
+    [BBPresetMedium] = {180, 100},
+    [BBPresetMaximum] = {300, 128},
+};
+
+BBPlaybackBufferPreset BBSelectedPreset(void) {
+    NSInteger preset = [NSUserDefaults.standardUserDefaults integerForKey:BBPresetKey];
+    return preset >= BBPresetDefault && preset < BBPresetCount ? preset : BBPresetDefault;
+}
+
 static void BBRegisterDefaults(void) {
-    [[NSUserDefaults standardUserDefaults] registerDefaults:@{
-        BBEnabledKey: @YES,
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSDictionary *stored = [defaults persistentDomainForName:NSBundle.mainBundle.bundleIdentifier];
+    if (!stored[BBPresetKey]) {
+        NSNumber *legacyEnabled = stored[BBEnabledKey];
+        BOOL hasLegacySettings = legacyEnabled || stored[BBTargetSecondsKey] || stored[BBMemoryCapMBKey];
+        if (hasLegacySettings) {
+            BBPlaybackBufferPreset migrated = legacyEnabled && !legacyEnabled.boolValue ? BBPresetDefault : BBPresetCustom;
+            [defaults setInteger:migrated forKey:BBPresetKey];
+        }
+    }
+    [defaults registerDefaults:@{
+        BBPresetKey: @(BBPresetDefault),
         BBTargetSecondsKey: @300,
         BBMemoryCapMBKey: @0, /* 0 = Auto (100 MiB) */
-        BBProbeEnabledKey: @YES,
+        BBProbeEnabledKey: @NO,
     }];
 }
 
 static bb_settings_t BBSettingsFromPrefs(void) {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    bb_settings_t settings;
-    memset(&settings, 0, sizeof(settings));
-    settings.enabled = [defaults boolForKey:BBEnabledKey];
-    settings.target_ms = (int64_t)[defaults integerForKey:BBTargetSecondsKey] * 1000;
-    if (settings.target_ms <= 0) settings.target_ms = 300000;
-    NSInteger capMB = [defaults integerForKey:BBMemoryCapMBKey];
-    settings.cap_bytes = capMB > 0 ? capMB * 1024 * 1024 : 0;
-    return settings;
+    BBPlaybackBufferPreset preset = BBSelectedPreset();
+    BBBufferLimits limits = BBPresetLimits[preset];
+    if (preset == BBPresetCustom) {
+        limits.seconds = [defaults integerForKey:BBTargetSecondsKey];
+        if (limits.seconds <= 0) limits.seconds = BBPresetLimits[BBPresetMaximum].seconds;
+        limits.budgetMiB = [defaults integerForKey:BBMemoryCapMBKey];
+    }
+    return (bb_settings_t){
+        .enabled = preset != BBPresetDefault,
+        .target_ms = (int64_t)limits.seconds * 1000,
+        .cap_bytes = limits.budgetMiB > 0 ? (int64_t)limits.budgetMiB * 1024 * 1024 : 0,
+    };
 }
 
 /* ------------------------------------------------------------------ */
 /* Integration seam: one UMP chunk in, one UMP chunk out.             */
-/* The future hook calls this on every SABR response chunk before    */
-/* the original implementation reads it. Thread-safe.                  */
+/* The receive hook passes complete media headers and policies here. */
 /* ------------------------------------------------------------------ */
 
 static bb_state_t BBState;
@@ -173,89 +171,298 @@ static void BBProbeDump(void) {
     }
 }
 
-/* Visible load confirmation (0.1.1 diagnostic): if the dylib loads at
- * all, the user sees this alert — no log tooling needed to tell "loaded"
- * apart from "probe write failed". Never crashes the host app. */
-static void BBShowLoadedAlert(void) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        @try {
-            UIWindow *window = nil;
-            for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
-                if (![scene isKindOfClass:[UIWindowScene class]]) continue;
-                for (UIWindow *w in ((UIWindowScene *)scene).windows) {
-                    if (w.isKeyWindow) { window = w; break; }
-                }
-                if (window) break;
-            }
-            if (!window) return;
-            UIViewController *vc = window.rootViewController;
-            while (vc.presentedViewController) vc = vc.presentedViewController;
-            UIAlertController *alert = [UIAlertController
-                alertControllerWithTitle:@"BufferBuddy loaded"
-                                 message:@"Probe file: Documents/BufferBuddy/probe.txt in this app's data folder (LiveContainer: Open Data Folder)."
-                          preferredStyle:UIAlertControllerStyleAlert];
-            [alert addAction:[UIAlertAction actionWithTitle:@"OK"
-                                                      style:UIAlertActionStyleDefault
-                                                    handler:nil]];
-            [vc presentViewController:alert animated:YES completion:nil];
-        } @catch (NSException *e) {
-            NSLog(@"[BufferBuddy] alert failed: %@", e);
-        }
-    });
-}
-
-/* ------------------------------------------------------------------ */
-/* v0.2 observation hooks (log-only, no mutation, pure ObjC runtime — */
-/* no CydiaSubstrate link, so the dylib keeps loading as 0.1 did).    */
-/* Answers the two questions probe.txt could not: what object does    */
-/* didReceiveData: actually receive (raw UMP bytes?), and what class  */
-/* is the argument to onNextRequestPolicy: (mutable policy object?).  */
-/* Only the first 3 invocations of each are logged; everything is     */
-/* forwarded to the original implementation unmodified.              */
-/* ------------------------------------------------------------------ */
-
-static os_unfair_lock BBProbe2Lock = OS_UNFAIR_LOCK_INIT;
-
-static void BBAppendProbe2(NSString *line) {
-    os_unfair_lock_lock(&BBProbe2Lock);
-    @autoreleasepool {
-        NSString *dir = [NSHomeDirectory()
-            stringByAppendingPathComponent:@"Documents/BufferBuddy"];
-        [[NSFileManager defaultManager] createDirectoryAtPath:dir
-                                  withIntermediateDirectories:YES
-                                                   attributes:nil error:nil];
-        NSString *path = [dir stringByAppendingPathComponent:@"probe2.txt"];
-        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
-        NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
-        if (fh) {
-            [fh seekToEndOfFile];
-            [fh writeData:data];
-            [fh closeFile];
-        } else {
-            [line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
-        }
-    }
-    os_unfair_lock_unlock(&BBProbe2Lock);
-}
-
-/* ------------------------------------------------------------------ */
-/* v0.3 production hook: MLOnesieUMPController -didReceiveData:.     */
-/* Chunks arrive as OS_dispatch_data (an NSData subclass) carrying   */
-/* whole UMP parts, but a part may straddle two calls, so bytes are   */
-/* accumulated per controller instance and only complete parts are   */
-/* forwarded — a split part is held, never passed through unrewritten */
-/* (the engine would otherwise copy it verbatim and lose the rewrite).*/
-/* Incomplete tails flush verbatim on didCompleteWithError:. Any      */
-/* exception anywhere forwards the original chunk untouched.         */
-/* ------------------------------------------------------------------ */
-
 static const char BBAssocPendingKey;
 
 static IMP BBOrigDidReceiveData = NULL;
 static IMP BBOrigDidCompleteWithError = NULL;
-static int BBHookChunkCount = 0;
-static int BBHookRewriteCount = 0;
+static NSString *BBLastPolicy;
+static BOOL BBHookInstalled;
+static NSMutableArray<NSString *> *trace;
+static BOOL collecting;
+static double traceStart;
+static NSArray *installedObservers;
+static NSUInteger receiveCalls, completeParts, policyParts;
+static NSMutableDictionary<NSString *, NSNumber *> *lastSampleTimes;
+static NSString *lastServerABR;
+
+void BBCollect(BOOL enabled) {
+    @synchronized ([NSDate class]) {
+        if (enabled) {
+            trace = [NSMutableArray array];
+            lastSampleTimes = [NSMutableDictionary dictionary];
+            lastServerABR = nil;
+            receiveCalls = completeParts = policyParts = 0;
+            traceStart = NSProcessInfo.processInfo.systemUptime;
+            bb_settings_t settings = BBSettingsFromPrefs();
+            [trace addObject:[NSString stringWithFormat:@"BufferBuddy | YouTube %@ | policy hook %@ | observers %@\nEnabled: %@ | Target: %lld ms | Budget preference: %lld MiB (0 = automatic)",
+                [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"],
+                BBHookInstalled ? @"active" : @"unavailable", [installedObservers componentsJoinedByString:@", "],
+                settings.enabled ? @"YES" : @"NO", (long long)settings.target_ms,
+                (long long)(settings.cap_bytes / (1024 * 1024))]];
+        }
+        collecting = enabled;
+    }
+}
+
+BOOL BBCollecting(void) {
+    @synchronized ([NSDate class]) { return collecting; }
+}
+
+NSString *BBLogSnapshot(void) {
+    @synchronized ([NSDate class]) {
+        if (!trace) return nil;
+        return [NSString stringWithFormat:@"%@\nUMP receive calls: %lu | complete parts: %lu | policy parts: %lu\n%@",
+            trace.firstObject, (unsigned long)receiveCalls, (unsigned long)completeParts,
+            (unsigned long)policyParts, [[trace subarrayWithRange:NSMakeRange(1, trace.count - 1)] componentsJoinedByString:@"\n"]];
+    }
+}
+
+static void BBRecord(NSString *event) {
+    @synchronized ([NSDate class]) {
+        if (!collecting) return;
+        if (trace.count >= 2001) [trace removeObjectAtIndex:1];
+        [trace addObject:[NSString stringWithFormat:@"+%.3fs %@", NSProcessInfo.processInfo.systemUptime - traceStart, event]];
+    }
+}
+
+static void BBRecordServerABR(BOOL enabled) {
+    @synchronized ([NSDate class]) {
+        if (!collecting) return;
+        NSString *value = enabled ? @"YES" : @"NO";
+        if ([lastServerABR isEqualToString:value]) return;
+        lastServerABR = value;
+        BBRecord([NSString stringWithFormat:@"MLHAMPlayerItem usingServerABR = %@", value]);
+    }
+}
+
+static BOOL BBShouldSample(NSString *name) {
+    @synchronized ([NSDate class]) {
+        if (!collecting) return NO;
+        double now = NSProcessInfo.processInfo.systemUptime;
+        NSNumber *last = lastSampleTimes[name];
+        if (last && now - last.doubleValue < 1.0) return NO;
+        lastSampleTimes[name] = @(now);
+        return YES;
+    }
+}
+
+static void BBRecordSample(NSString *name, NSString *(^message)(void)) {
+    if (BBShouldSample(name)) BBRecord(message());
+}
+
+typedef struct HAMReadaheadPolicyResult {
+    double value;
+    BOOL flag;
+} BBReadaheadResult;
+
+static void BBObservePolicyEvaluations(NSMutableArray *installed) {
+    for (NSString *name in @[@"MLServerReadaheadPolicy", @"HAMDynamicReadaheadPolicy"]) {
+        Class cls = NSClassFromString(name);
+        SEL sel = @selector(evaluate);
+        Method method = class_getInstanceMethod(cls, sel);
+        if (!method) continue;
+        NSMethodSignature *signature = [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(method)];
+        if (signature.numberOfArguments != 2 || strcmp(signature.methodReturnType, @encode(BBReadaheadResult)))
+            continue;
+        IMP original = method_getImplementation(method);
+        IMP observer = imp_implementationWithBlock(^BBReadaheadResult(id receiver) {
+            BBReadaheadResult result = ((BBReadaheadResult (*)(id, SEL))original)(receiver, sel);
+            BBRecordSample(name, ^NSString *{
+                return [NSString stringWithFormat:@"%@ evaluate returned %.6g, flag=%d (raw)", name, result.value, result.flag];
+            });
+            return result;
+        });
+        if (!class_addMethod(cls, sel, observer, method_getTypeEncoding(method)))
+            method_setImplementation(method, observer);
+        [installed addObject:[name stringByAppendingString:@" evaluate"]];
+    }
+}
+
+static void BBObservePlatypusLoader(NSMutableArray *installed) {
+    Class cls = NSClassFromString(@"MLPlatypusABRLoader");
+    for (NSString *name in @[@"continueLoading", @"playbackControllerCallbacksGetAbrState:", @"onChunkStartLoading:"]) {
+        SEL sel = NSSelectorFromString(name);
+        Method method = class_getInstanceMethod(cls, sel);
+        if (!method) continue;
+        NSMethodSignature *signature = [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(method)];
+        if (strcmp(signature.methodReturnType, @encode(void))) continue;
+        NSString *label = [@"MLPlatypusABRLoader " stringByAppendingString:name];
+        IMP original = method_getImplementation(method);
+        IMP observer = NULL;
+        if (sel == @selector(continueLoading) && signature.numberOfArguments == 2) {
+            observer = imp_implementationWithBlock(^(id receiver) {
+                BBRecordSample(label, ^NSString *{ return label; });
+                ((void (*)(id, SEL))original)(receiver, sel);
+            });
+        } else if (signature.numberOfArguments == 3) {
+            const char *argType = [signature getArgumentTypeAtIndex:2];
+            if (sel == @selector(playbackControllerCallbacksGetAbrState:) && !strcmp(argType, "^v")) {
+                observer = imp_implementationWithBlock(^(id receiver, void *state) {
+                    BBRecordSample(label, ^NSString *{ return label; });
+                    ((void (*)(id, SEL, void *))original)(receiver, sel, state);
+                });
+            } else if (sel == @selector(onChunkStartLoading:) && !strcmp(argType, "@")) {
+                observer = imp_implementationWithBlock(^(id receiver, id chunk) {
+                    BBRecordSample(label, ^NSString *{ return label; });
+                    ((void (*)(id, SEL, id))original)(receiver, sel, chunk);
+                });
+            }
+        }
+        if (!observer) continue;
+        if (!class_addMethod(cls, sel, observer, method_getTypeEncoding(method)))
+            method_setImplementation(method, observer);
+        [installed addObject:label];
+    }
+}
+
+typedef struct {
+    double first, second, third;
+} BBPlayerTime;
+
+static BOOL BBMatchesGetter(Method method, const char *returnType) {
+    if (!method) return NO;
+    NSMethodSignature *signature = [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(method)];
+    return signature.numberOfArguments == 2 && !strcmp(signature.methodReturnType, returnType);
+}
+
+static void BBObserveBufferedMediaTime(NSMutableArray *installed) {
+    Class cls = NSClassFromString(@"MLHAMPlayerItem");
+    SEL sel = @selector(bufferedMediaTime);
+    Method method = class_getInstanceMethod(cls, sel);
+    if (!BBMatchesGetter(method, @encode(double))) return;
+    SEL current = @selector(currentTime);
+    Method currentMethod = class_getInstanceMethod(cls, current);
+    BOOL hasCurrentTime = BBMatchesGetter(currentMethod, @encode(BBPlayerTime));
+    IMP original = method_getImplementation(method);
+    NSString *label = hasCurrentTime ? @"MLHAMPlayerItem bufferedMediaTime + currentTime"
+                                     : @"MLHAMPlayerItem bufferedMediaTime";
+    IMP observer = imp_implementationWithBlock(^double(id receiver) {
+        double value = ((double (*)(id, SEL))original)(receiver, sel);
+        BBRecordSample(label, ^NSString *{
+            Method runtimeCurrent = hasCurrentTime ? class_getInstanceMethod(object_getClass(receiver), current) : NULL;
+            if (BBMatchesGetter(runtimeCurrent, @encode(BBPlayerTime))) {
+                BBPlayerTime time = ((BBPlayerTime (*)(id, SEL))method_getImplementation(runtimeCurrent))(receiver, current);
+                return [NSString stringWithFormat:@"%@ | buffered=%.6g | current=(%.6g, %.6g, %.6g) (raw)",
+                    label, value, time.first, time.second, time.third];
+            }
+            return [NSString stringWithFormat:@"%@ %.6g (raw)", label, value];
+        });
+        return value;
+    });
+    if (!class_addMethod(cls, sel, observer, method_getTypeEncoding(method)))
+        method_setImplementation(method, observer);
+    [installed addObject:label];
+}
+
+static void BBObserveTrackBuffer(NSMutableArray *installed) {
+    Class cls = NSClassFromString(@"MLServerABRController");
+    SEL sel = @selector(bufferedTime);
+    SEL current = @selector(currentMediaTimeSeconds);
+    SEL contentType = @selector(mediaContentType);
+    Method method = class_getInstanceMethod(cls, sel);
+    Method currentMethod = class_getInstanceMethod(cls, current);
+    Method typeMethod = class_getInstanceMethod(cls, contentType);
+    if ((!BBMatchesGetter(method, @encode(CMTime)) && !BBMatchesGetter(method, "{?=qiIq}")) ||
+        !BBMatchesGetter(currentMethod, @encode(double)) || !BBMatchesGetter(typeMethod, @encode(int))) return;
+    IMP original = method_getImplementation(method);
+    IMP currentGetter = method_getImplementation(currentMethod);
+    IMP typeGetter = method_getImplementation(typeMethod);
+    NSString *label = @"MLServerABRController track buffer";
+    IMP observer = imp_implementationWithBlock(^CMTime(id receiver) {
+        CMTime value = ((CMTime (*)(id, SEL))original)(receiver, sel);
+        if (CMTIME_IS_NUMERIC(value) && BBCollecting()) {
+            int type = ((int (*)(id, SEL))typeGetter)(receiver, contentType);
+            NSString *trackLabel = [NSString stringWithFormat:@"%@ type=%d", label, type];
+            BBRecordSample(trackLabel, ^NSString *{
+                double end = CMTimeGetSeconds(value);
+                double playhead = ((double (*)(id, SEL))currentGetter)(receiver, current);
+                return [NSString stringWithFormat:@"%@ | buffered=%.3fs | playhead=%.3fs | delta=%.3fs",
+                    trackLabel, end, playhead, end - playhead];
+            });
+        }
+        return value;
+    });
+    if (!class_addMethod(cls, sel, observer, method_getTypeEncoding(method)))
+        method_setImplementation(method, observer);
+    [installed addObject:label];
+}
+
+static void BBObservePlayerPath(NSMutableArray *installed) {
+    NSDictionary *entryPoints = @{
+        @"MLPlatypusABRLoader": @"loadVideo",
+        @"MLServerABRController": @"prepare",
+        @"MLHAMPlayerItem": @"usingServerABR"
+    };
+    for (NSString *name in entryPoints) {
+        Class cls = NSClassFromString(name);
+        SEL sel = NSSelectorFromString(entryPoints[name]);
+        Method method = class_getInstanceMethod(cls, sel);
+        if (!method) continue;
+        NSMethodSignature *signature = [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(method)];
+        if (signature.numberOfArguments != 2) continue;
+        IMP original = method_getImplementation(method);
+        IMP observer;
+        if ([name isEqualToString:@"MLPlatypusABRLoader"]) {
+            if (strcmp(signature.methodReturnType, @encode(void))) continue;
+            observer = imp_implementationWithBlock(^(id receiver) {
+                if (BBCollecting()) BBRecord(@"MLPlatypusABRLoader loadVideo");
+                ((void (*)(id, SEL))original)(receiver, sel);
+            });
+        } else {
+            if (strcmp(signature.methodReturnType, @encode(BOOL))) continue;
+            observer = imp_implementationWithBlock(^BOOL(id receiver) {
+                BOOL result = ((BOOL (*)(id, SEL))original)(receiver, sel);
+                if ([name isEqualToString:@"MLHAMPlayerItem"]) BBRecordServerABR(result);
+                else if (BBCollecting()) BBRecord([NSString stringWithFormat:@"%@ %@ = %@",
+                    name, NSStringFromSelector(sel), result ? @"YES" : @"NO"]);
+                return result;
+            });
+        }
+        if (!class_addMethod(cls, sel, observer, method_getTypeEncoding(method)))
+            method_setImplementation(method, observer);
+        [installed addObject:[NSString stringWithFormat:@"%@ %@", name, NSStringFromSelector(sel)]];
+    }
+}
+
+static void BBObserveReadahead(void) {
+    NSMutableArray *installed = [NSMutableArray array];
+    NSDictionary *selectors = @{@"MLABRPolicy": @"setReadaheadCap:",
+        @"MLServerReadaheadPolicy": @"setPreferredTargetReadahead:",
+        @"HAMDynamicReadaheadPolicy": @"setPreferredTargetReadahead:",
+        @"MLHAMPlayerItem": @"setPreferredMaxReadahead:"};
+    for (NSString *name in selectors) {
+        SEL sel = NSSelectorFromString(selectors[name]);
+        Class cls = NSClassFromString(name);
+        Method m = class_getInstanceMethod(cls, sel);
+        if (!m) continue;
+        NSMethodSignature *sig = [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(m)];
+        if (sig.numberOfArguments != 3 || strcmp(sig.methodReturnType, "v") ||
+            strcmp([sig getArgumentTypeAtIndex:2], "d")) continue;
+        IMP previous = method_getImplementation(m);
+        IMP observer = imp_implementationWithBlock(^(id receiver, double value) {
+            if (BBCollecting()) BBRecord([NSString stringWithFormat:@"%@ %@ %.6g (raw)", name, NSStringFromSelector(sel), value]);
+            ((void (*)(id, SEL, double))previous)(receiver, sel, value);
+        });
+        if (!class_addMethod(cls, sel, observer, method_getTypeEncoding(m))) method_setImplementation(m, observer);
+        [installed addObject:name];
+    }
+    BBObservePlayerPath(installed);
+    BBObservePolicyEvaluations(installed);
+    BBObservePlatypusLoader(installed);
+    BBObserveBufferedMediaTime(installed);
+    BBObserveTrackBuffer(installed);
+    installedObservers = [installed copy];
+}
+
+NSString *BBPolicyStatus(void) {
+    @synchronized ([NSUserDefaults class]) {
+        return BBLastPolicy ?: (BBHookInstalled ? @"Waiting for a playback policy" : @"Playback hook unavailable");
+    }
+}
+
+static NSString *BBTargetText(int64_t ms) {
+    return ms < 0 ? @"absent" : [NSString stringWithFormat:@"%lld ms", (long long)ms];
+}
 
 static int BBReadVarint(const uint8_t *p, size_t avail, uint64_t *value, size_t *consumed) {
     uint64_t result = 0;
@@ -327,197 +534,133 @@ static void BBPolicyTargets(const uint8_t *p, size_t len,
     }
 }
 
-static void BBHookedDidReceiveData(id self, SEL _cmd, id arg) {
-    NSData *forward = nil;
-    BOOL forwardOriginal = NO;
-    NSMutableData *pending = nil;
-    NSUInteger pendingBefore = 0;
-    @try {
-        if ([arg isKindOfClass:[NSData class]]) {
-            if (BBHookChunkCount < 3) {
-                BBHookChunkCount++;
-                NSData *d = (NSData *)arg;
-                NSMutableString *line = [NSMutableString stringWithFormat:
-                    @"didReceiveData #%d class=%@ ", BBHookChunkCount,
-                    NSStringFromClass([arg class])];
-                const uint8_t *bytes = d.bytes;
-                NSUInteger n = d.length < 16 ? d.length : 16;
-                [line appendFormat:@"length=%lu firstBytes=", (unsigned long)d.length];
-                for (NSUInteger i = 0; i < n; i++) [line appendFormat:@"%02x", bytes[i]];
-                [line appendString:@"\n"];
-                BBAppendProbe2(line);
+// Preserve dispatch_data semantics for the native consumer of these callbacks.
+static id BBDispatchBytes(NSData *data) {
+    return dispatch_data_create(data.bytes, data.length, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+}
+
+static NSData *BBProcessPart(NSData *part) {
+    uint64_t type;
+    const uint8_t *payload;
+    size_t length;
+    if (!BBPartSplit(part, &type, &payload, &length) || (type != 35 && type != 20)) return part;
+    NSData *output = BBProcessUMPChunk(part);
+    if (type == 35) {
+        int64_t beforeA, beforeV, afterA, afterV;
+        BBPolicyTargets(payload, length, &beforeA, &beforeV);
+        if (BBPartSplit(output, &type, &payload, &length)) {
+            BBPolicyTargets(payload, length, &afterA, &afterV);
+            NSString *audio = [NSString stringWithFormat:@"Audio %@ → %@", BBTargetText(beforeA), BBTargetText(afterA)];
+            NSString *video = [NSString stringWithFormat:@"Video %@ → %@", BBTargetText(beforeV), BBTargetText(afterV)];
+            @synchronized ([NSUserDefaults class]) {
+                BBLastPolicy = [NSString stringWithFormat:@"%@\n%@", audio, video];
             }
-            pending = objc_getAssociatedObject(self, &BBAssocPendingKey);
-            if (!pending) {
-                pending = [NSMutableData data];
-                objc_setAssociatedObject(self, &BBAssocPendingKey, pending,
-                                         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            BBRecord([NSString stringWithFormat:@"UMP policy | %@ | %@", audio, video]);
+        }
+    }
+    return output;
+}
+
+static void BBHookedDidReceiveData(id self, SEL cmd, id arg) {
+    @synchronized ([NSDate class]) {
+        if (collecting) receiveCalls++;
+    }
+    NSUInteger partsInCall = 0, policiesInCall = 0;
+    void (*receive)(id, SEL, id) = (void (*)(id, SEL, id))BBOrigDidReceiveData;
+    @synchronized (self) {
+        NSData *tail = objc_getAssociatedObject(self, &BBAssocPendingKey);
+        if ((id)tail == NSNull.null) { receive(self, cmd, arg); return; }
+        id forward = nil;
+        @try {
+            if (![arg isKindOfClass:NSData.class]) {
+                // Fall back for the rest of this response if delivery format changes.
+                @throw [NSException exceptionWithName:@"BBUnexpectedData" reason:nil userInfo:nil];
             }
-            @synchronized (pending) {
-                pendingBefore = pending.length;
-                [pending appendData:(NSData *)arg];
-                NSMutableData *out = [NSMutableData data];
-                while (pending.length > 0) {
-                    size_t total = bb_ump_part_total_length(pending.bytes, pending.length);
-                    if (total == 0) break;
-                    NSData *part = [NSData dataWithBytes:pending.bytes length:total];
-                    uint64_t ptype = 0;
-                    const uint8_t *pp = NULL;
-                    size_t plen = 0;
-                    BOOL isPolicy = BBPartSplit(part, &ptype, &pp, &plen) && ptype == 35;
-                    int64_t beforeA = -1, beforeV = -1;
-                    if (isPolicy) BBPolicyTargets(pp, plen, &beforeA, &beforeV);
-                    NSData *rewritten = BBProcessUMPChunk(part);
-                    if (isPolicy && BBHookRewriteCount < 5) {
-                        BBHookRewriteCount++;
-                        int64_t afterA = -1, afterV = -1;
-                        uint64_t ptype2 = 0;
-                        const uint8_t *pp2 = NULL;
-                        size_t plen2 = 0;
-                        if (BBPartSplit(rewritten, &ptype2, &pp2, &plen2) && ptype2 == 35)
-                            BBPolicyTargets(pp2, plen2, &afterA, &afterV);
-                        BBAppendProbe2([NSString stringWithFormat:
-                            @"rewrite #%d audio %lld->%lld video %lld->%lld\n",
-                            BBHookRewriteCount,
-                            (long long)beforeA, (long long)afterA,
-                            (long long)beforeV, (long long)afterV]);
+            NSData *input = arg;
+            if (tail) {
+                NSMutableData *joined = [tail mutableCopy];
+                [joined appendData:input];
+                input = joined;
+            }
+            NSMutableData *out = nil;
+            NSUInteger offset = 0, copied = 0;
+            const uint8_t *bytes = input.bytes;
+            while (offset < input.length) {
+                size_t size = bb_ump_part_total_length(bytes + offset, input.length - offset);
+                if (!size) break;
+                partsInCall++;
+                if (bytes[offset] == 35) policiesInCall++;
+                if (bytes[offset] == 20 || bytes[offset] == 35) {
+                    NSData *part = [input subdataWithRange:NSMakeRange(offset, size)];
+                    NSData *result = BBProcessPart(part);
+                    if (![part isEqualToData:result]) {
+                        if (!out) out = [NSMutableData data];
+                        [out appendBytes:bytes + copied length:offset - copied];
+                        [out appendData:result];
+                        copied = offset + size;
                     }
-                    [out appendData:rewritten];
-                    [pending replaceBytesInRange:NSMakeRange(0, total)
-                                        withBytes:NULL length:0];
                 }
-                forward = out;
+                offset += size;
             }
-        } else {
-            forwardOriginal = YES;
+            NSData *nextTail = nil;
+            NSUInteger remaining = input.length - offset;
+            BOOL bypass = remaining > 4 * 1024 * 1024;
+            if (bypass) offset = input.length;
+            else if (remaining) nextTail = [input subdataWithRange:NSMakeRange(offset, remaining)];
+            if (out) {
+                [out appendBytes:bytes + copied length:offset - copied];
+                forward = BBDispatchBytes(out);
+            } else if (!tail && offset == input.length) forward = arg;
+            else if (offset) forward = BBDispatchBytes([input subdataWithRange:NSMakeRange(0, offset)]);
+            objc_setAssociatedObject(self, &BBAssocPendingKey, bypass ? (id)NSNull.null : nextTail,
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        } @catch (NSException *e) {
+            objc_setAssociatedObject(self, &BBAssocPendingKey, NSNull.null, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            if (tail.length) receive(self, cmd, BBDispatchBytes(tail));
+            forward = arg;
         }
-    } @catch (NSException *e) {
-        NSLog(@"[BufferBuddy] hook failed: %@ — forwarding original", e);
-        if (pending) {
-            @try { [pending setLength:pendingBefore]; } @catch (NSException *e2) {}
-        }
-        forwardOriginal = YES;
-    }
-    if (forwardOriginal) {
-        ((void (*)(id, SEL, id))BBOrigDidReceiveData)(self, _cmd, arg);
-    } else if (forward && forward.length > 0) {
-        ((void (*)(id, SEL, id))BBOrigDidReceiveData)(self, _cmd, forward);
-    }
-    /* Empty forward means every byte is held as an incomplete part; it
-     * goes out with the next chunk, or verbatim on completion. */
-}
-
-static void BBHookedDidCompleteWithError(id self, SEL _cmd, id arg) {
-    @try {
-        NSMutableData *pending = objc_getAssociatedObject(self, &BBAssocPendingKey);
-        if (pending.length > 0) {
-            NSData *rest = [pending copy];
-            [pending setLength:0];
-            ((void (*)(id, SEL, id))BBOrigDidReceiveData)(self, _cmd, rest);
-        }
-    } @catch (NSException *e) {
-        NSLog(@"[BufferBuddy] flush failed: %@", e);
-    }
-    ((void (*)(id, SEL, id))BBOrigDidCompleteWithError)(self, _cmd, arg);
-}
-
-static IMP BBOrigOnNextRequestPolicy = NULL;
-static int BBObsPolicyCount = 0;
-
-static void BBLogOnNextRequestPolicy(id self, SEL _cmd, id arg) {
-    @try {
-        if (BBObsPolicyCount < 3) {
-            BBObsPolicyCount++;
-            NSMutableString *line = [NSMutableString stringWithFormat:
-                @"onNextRequestPolicy #%d class=%@ methods:\n", BBObsPolicyCount,
-                NSStringFromClass([arg class])];
-            unsigned int mc = 0;
-            Method *methods = class_copyMethodList([arg class], &mc);
-            for (unsigned int i = 0; i < mc && i < 200; i++) {
-                [line appendFormat:@"  - %@ [%s]\n",
-                    NSStringFromSelector(method_getName(methods[i])),
-                    method_getTypeEncoding(methods[i]) ?: "?"];
+        @synchronized ([NSDate class]) {
+            if (collecting) {
+                completeParts += partsInCall;
+                policyParts += policiesInCall;
             }
-            free(methods);
-            BBAppendProbe2(line);
         }
-    } @catch (NSException *e) {
-        NSLog(@"[BufferBuddy] onNextRequestPolicy log failed: %@", e);
-    }
-    ((void (*)(id, SEL, id))BBOrigOnNextRequestPolicy)(self, _cmd, arg);
-}
-
-/* Encoding must be: void return, object self, SEL, one object argument
- * (e.g. "v24@0:8@16" with frame offsets). Anything else: do not hook. */
-static BOOL BBEncodingIsVoidObjectArg(const char *enc) {
-    if (!enc || enc[0] != 'v') return NO;
-    const char *p = enc + 1;
-    while (*p >= '0' && *p <= '9') p++;
-    if (*p != '@') return NO;
-    p++;
-    while (*p >= '0' && *p <= '9') p++;
-    if (*p != ':') return NO;
-    p++;
-    while (*p >= '0' && *p <= '9') p++;
-    return *p == '@';
-}
-
-static void BBInstallProductionHooks(void) {
-    Class umpCtl = NSClassFromString(@"MLOnesieUMPController");
-    if (umpCtl) {
-        Method m = class_getInstanceMethod(umpCtl, @selector(didReceiveData:));
-        if (m && BBEncodingIsVoidObjectArg(method_getTypeEncoding(m))) {
-            BBOrigDidReceiveData = method_setImplementation(m, (IMP)BBHookedDidReceiveData);
-            BBAppendProbe2(@"install didReceiveData: production hook installed\n");
-        } else {
-            BBAppendProbe2([NSString stringWithFormat:
-                @"install didReceiveData: SKIPPED encoding=%s\n",
-                m ? method_getTypeEncoding(m) : "(no method)"]);
-        }
-        Method mc = class_getInstanceMethod(umpCtl, @selector(didCompleteWithError:));
-        if (mc && BBEncodingIsVoidObjectArg(method_getTypeEncoding(mc))) {
-            BBOrigDidCompleteWithError = method_setImplementation(mc, (IMP)BBHookedDidCompleteWithError);
-            BBAppendProbe2(@"install didCompleteWithError: flush hook installed\n");
-        } else {
-            BBAppendProbe2([NSString stringWithFormat:
-                @"install didCompleteWithError: SKIPPED encoding=%s\n",
-                mc ? method_getTypeEncoding(mc) : "(no method)"]);
-        }
-    } else {
-        BBAppendProbe2(@"install didReceiveData: MLOnesieUMPController class not found\n");
-    }
-    Class policy = NSClassFromString(@"MLABRPolicy");
-    if (policy) {
-        Method m = class_getInstanceMethod(policy, @selector(onNextRequestPolicy:));
-        if (m && BBEncodingIsVoidObjectArg(method_getTypeEncoding(m))) {
-            BBOrigOnNextRequestPolicy = method_setImplementation(m, (IMP)BBLogOnNextRequestPolicy);
-            BBAppendProbe2(@"install onNextRequestPolicy: observation installed\n");
-        } else {
-            BBAppendProbe2([NSString stringWithFormat:
-                @"install onNextRequestPolicy: SKIPPED encoding=%s\n",
-                m ? method_getTypeEncoding(m) : "(no method)"]);
-        }
-    } else {
-        BBAppendProbe2(@"install onNextRequestPolicy: MLABRPolicy class not found\n");
+        if (forward) receive(self, cmd, forward);
     }
 }
 
-/* ------------------------------------------------------------------ */
-/* Hook installation (v0.3): the probe confirmed the interception    */
-/* point — MLOnesieUMPController -didReceiveData: receives whole UMP  */
-/* parts, including NextRequestPolicy (type 35) with 60 s targets.    */
-/* The production hook above rewrites those targets to the floor;    */
-/* onNextRequestPolicy: stays log-only observation.                   */
-/* ------------------------------------------------------------------ */
+static void BBHookedDidCompleteWithError(id self, SEL cmd, id error) {
+    @synchronized (self) {
+        NSData *rest = objc_getAssociatedObject(self, &BBAssocPendingKey);
+        objc_setAssociatedObject(self, &BBAssocPendingKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if ((id)rest != NSNull.null && rest.length)
+            ((void (*)(id, SEL, id))BBOrigDidReceiveData)(self, @selector(didReceiveData:), BBDispatchBytes(rest));
+        ((void (*)(id, SEL, id))BBOrigDidCompleteWithError)(self, cmd, error);
+    }
+}
+
+static BOOL BBMatchesCallback(Method method) {
+    if (!method) return NO;
+    NSMethodSignature *sig = [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(method)];
+    return sig.numberOfArguments == 3 && !strcmp(sig.methodReturnType, "v") &&
+           !strcmp([sig getArgumentTypeAtIndex:2], "@");
+}
 
 static void BBInstallHooks(void) {
-    NSLog(@"[BufferBuddy] loaded (engine v0.3, production hook on didReceiveData:)");
-    BBInstallProductionHooks();
+    Class cls = NSClassFromString(@"MLOnesieUMPController");
+    Method receive = class_getInstanceMethod(cls, @selector(didReceiveData:));
+    Method finish = class_getInstanceMethod(cls, @selector(didCompleteWithError:));
+    if (!BBMatchesCallback(receive) || !BBMatchesCallback(finish)) return;
+    BBOrigDidCompleteWithError = method_setImplementation(finish, (IMP)BBHookedDidCompleteWithError);
+    BBOrigDidReceiveData = method_setImplementation(receive, (IMP)BBHookedDidReceiveData);
+    BBHookInstalled = YES;
 }
+
+extern void BBInstallSettings(void);
 
 %ctor {
     NSLog(@"[BufferBuddy] ctor running");
-    BBShowLoadedAlert();
+    BBInstallSettings();
     BBRegisterDefaults();
     if ([[NSUserDefaults standardUserDefaults] boolForKey:BBProbeEnabledKey]) {
         /* Class enumeration can take a moment; keep it off the launch path. */
@@ -526,4 +669,5 @@ static void BBInstallHooks(void) {
         });
     }
     BBInstallHooks();
+    BBObserveReadahead();
 }
