@@ -1,5 +1,6 @@
 /* BufferBuddy rewrites complete SABR policy parts before YouTube consumes them. */
 #import <Foundation/Foundation.h>
+#import <CoreMedia/CoreMedia.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <os/lock.h>
@@ -207,15 +208,19 @@ static void BBRecordServerABR(BOOL enabled) {
     }
 }
 
-static void BBRecordSample(NSString *name, NSString *(^message)(void)) {
+static BOOL BBShouldSample(NSString *name) {
     @synchronized ([NSDate class]) {
-        if (!collecting) return;
+        if (!collecting) return NO;
         double now = NSProcessInfo.processInfo.systemUptime;
         NSNumber *last = lastSampleTimes[name];
-        if (last && now - last.doubleValue < 1.0) return;
+        if (last && now - last.doubleValue < 1.0) return NO;
         lastSampleTimes[name] = @(now);
-        BBRecord(message());
+        return YES;
     }
+}
+
+static void BBRecordSample(NSString *name, NSString *(^message)(void)) {
+    if (BBShouldSample(name)) BBRecord(message());
 }
 
 typedef struct HAMReadaheadPolicyResult {
@@ -283,20 +288,71 @@ static void BBObservePlatypusLoader(NSMutableArray *installed) {
     }
 }
 
+typedef struct {
+    double first, second, third;
+} BBPlayerTime;
+
+static BOOL BBMatchesGetter(Method method, const char *returnType) {
+    if (!method) return NO;
+    NSMethodSignature *signature = [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(method)];
+    return signature.numberOfArguments == 2 && !strcmp(signature.methodReturnType, returnType);
+}
+
 static void BBObserveBufferedMediaTime(NSMutableArray *installed) {
     Class cls = NSClassFromString(@"MLHAMPlayerItem");
     SEL sel = @selector(bufferedMediaTime);
     Method method = class_getInstanceMethod(cls, sel);
-    if (!method) return;
-    NSMethodSignature *signature = [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(method)];
-    if (signature.numberOfArguments != 2 || strcmp(signature.methodReturnType, @encode(double))) return;
+    if (!BBMatchesGetter(method, @encode(double))) return;
+    SEL current = @selector(currentTime);
+    Method currentMethod = class_getInstanceMethod(cls, current);
+    BOOL hasCurrentTime = BBMatchesGetter(currentMethod, @encode(BBPlayerTime));
     IMP original = method_getImplementation(method);
-    NSString *label = @"MLHAMPlayerItem bufferedMediaTime";
+    NSString *label = hasCurrentTime ? @"MLHAMPlayerItem bufferedMediaTime + currentTime"
+                                     : @"MLHAMPlayerItem bufferedMediaTime";
     IMP observer = imp_implementationWithBlock(^double(id receiver) {
         double value = ((double (*)(id, SEL))original)(receiver, sel);
         BBRecordSample(label, ^NSString *{
+            Method runtimeCurrent = hasCurrentTime ? class_getInstanceMethod(object_getClass(receiver), current) : NULL;
+            if (BBMatchesGetter(runtimeCurrent, @encode(BBPlayerTime))) {
+                BBPlayerTime time = ((BBPlayerTime (*)(id, SEL))method_getImplementation(runtimeCurrent))(receiver, current);
+                return [NSString stringWithFormat:@"%@ | buffered=%.6g | current=(%.6g, %.6g, %.6g) (raw)",
+                    label, value, time.first, time.second, time.third];
+            }
             return [NSString stringWithFormat:@"%@ %.6g (raw)", label, value];
         });
+        return value;
+    });
+    if (!class_addMethod(cls, sel, observer, method_getTypeEncoding(method)))
+        method_setImplementation(method, observer);
+    [installed addObject:label];
+}
+
+static void BBObserveTrackBuffer(NSMutableArray *installed) {
+    Class cls = NSClassFromString(@"MLServerABRController");
+    SEL sel = @selector(bufferedTime);
+    SEL current = @selector(currentMediaTimeSeconds);
+    SEL contentType = @selector(mediaContentType);
+    Method method = class_getInstanceMethod(cls, sel);
+    Method currentMethod = class_getInstanceMethod(cls, current);
+    Method typeMethod = class_getInstanceMethod(cls, contentType);
+    if ((!BBMatchesGetter(method, @encode(CMTime)) && !BBMatchesGetter(method, "{?=qiIq}")) ||
+        !BBMatchesGetter(currentMethod, @encode(double)) || !BBMatchesGetter(typeMethod, @encode(int))) return;
+    IMP original = method_getImplementation(method);
+    IMP currentGetter = method_getImplementation(currentMethod);
+    IMP typeGetter = method_getImplementation(typeMethod);
+    NSString *label = @"MLServerABRController track buffer";
+    IMP observer = imp_implementationWithBlock(^CMTime(id receiver) {
+        CMTime value = ((CMTime (*)(id, SEL))original)(receiver, sel);
+        if (CMTIME_IS_NUMERIC(value) && BBCollecting()) {
+            int type = ((int (*)(id, SEL))typeGetter)(receiver, contentType);
+            NSString *trackLabel = [NSString stringWithFormat:@"%@ type=%d", label, type];
+            BBRecordSample(trackLabel, ^NSString *{
+                double end = CMTimeGetSeconds(value);
+                double playhead = ((double (*)(id, SEL))currentGetter)(receiver, current);
+                return [NSString stringWithFormat:@"%@ | buffered=%.3fs | playhead=%.3fs | delta=%.3fs",
+                    trackLabel, end, playhead, end - playhead];
+            });
+        }
         return value;
     });
     if (!class_addMethod(cls, sel, observer, method_getTypeEncoding(method)))
@@ -367,6 +423,7 @@ static void BBObserveReadahead(void) {
     BBObservePolicyEvaluations(installed);
     BBObservePlatypusLoader(installed);
     BBObserveBufferedMediaTime(installed);
+    BBObserveTrackBuffer(installed);
     installedObservers = [installed copy];
 }
 
