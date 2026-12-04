@@ -153,13 +153,15 @@ static NSMutableArray<NSString *> *trace;
 static BOOL collecting;
 static double traceStart;
 static NSArray *installedObservers;
+static NSUInteger receiveCalls, completeParts, policyParts;
 
 void BBCollect(BOOL enabled) {
     @synchronized ([NSDate class]) {
         if (enabled) {
             trace = [NSMutableArray array];
+            receiveCalls = completeParts = policyParts = 0;
             traceStart = NSProcessInfo.processInfo.systemUptime;
-            [trace addObject:[NSString stringWithFormat:@"BufferBuddy | YouTube %@ | policy hook %@ | readahead observers %@",
+            [trace addObject:[NSString stringWithFormat:@"BufferBuddy | YouTube %@ | policy hook %@ | observers %@",
                 [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"],
                 BBHookInstalled ? @"active" : @"unavailable", [installedObservers componentsJoinedByString:@", "]]];
         }
@@ -172,7 +174,12 @@ BOOL BBCollecting(void) {
 }
 
 NSString *BBLogSnapshot(void) {
-    @synchronized ([NSDate class]) { return [trace componentsJoinedByString:@"\n"]; }
+    @synchronized ([NSDate class]) {
+        if (!trace) return nil;
+        return [NSString stringWithFormat:@"%@\nUMP receive calls: %lu | complete parts: %lu | policy parts: %lu\n%@",
+            trace.firstObject, (unsigned long)receiveCalls, (unsigned long)completeParts,
+            (unsigned long)policyParts, [[trace subarrayWithRange:NSMakeRange(1, trace.count - 1)] componentsJoinedByString:@"\n"]];
+    }
 }
 
 static void BBRecord(NSString *event) {
@@ -180,6 +187,42 @@ static void BBRecord(NSString *event) {
         if (!collecting) return;
         if (trace.count >= 2001) [trace removeObjectAtIndex:1];
         [trace addObject:[NSString stringWithFormat:@"+%.3fs %@", NSProcessInfo.processInfo.systemUptime - traceStart, event]];
+    }
+}
+
+static void BBObservePlayerPath(NSMutableArray *installed) {
+    NSDictionary *entryPoints = @{
+        @"MLPlatypusABRLoader": @"loadVideo",
+        @"MLServerABRController": @"prepare",
+        @"MLHAMPlayerItem": @"usingServerABR"
+    };
+    for (NSString *name in entryPoints) {
+        Class cls = NSClassFromString(name);
+        SEL sel = NSSelectorFromString(entryPoints[name]);
+        Method method = class_getInstanceMethod(cls, sel);
+        if (!method) continue;
+        NSMethodSignature *signature = [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(method)];
+        if (signature.numberOfArguments != 2) continue;
+        IMP original = method_getImplementation(method);
+        IMP observer;
+        if ([name isEqualToString:@"MLPlatypusABRLoader"]) {
+            if (strcmp(signature.methodReturnType, @encode(void))) continue;
+            observer = imp_implementationWithBlock(^(id receiver) {
+                if (BBCollecting()) BBRecord(@"MLPlatypusABRLoader loadVideo");
+                ((void (*)(id, SEL))original)(receiver, sel);
+            });
+        } else {
+            if (strcmp(signature.methodReturnType, @encode(BOOL))) continue;
+            observer = imp_implementationWithBlock(^BOOL(id receiver) {
+                BOOL result = ((BOOL (*)(id, SEL))original)(receiver, sel);
+                if (BBCollecting()) BBRecord([NSString stringWithFormat:@"%@ %@ = %@",
+                    name, NSStringFromSelector(sel), result ? @"YES" : @"NO"]);
+                return result;
+            });
+        }
+        if (!class_addMethod(cls, sel, observer, method_getTypeEncoding(method)))
+            method_setImplementation(method, observer);
+        [installed addObject:[NSString stringWithFormat:@"%@ %@", name, NSStringFromSelector(sel)]];
     }
 }
 
@@ -205,6 +248,7 @@ static void BBObserveReadahead(void) {
         if (!class_addMethod(cls, sel, observer, method_getTypeEncoding(m))) method_setImplementation(m, observer);
         [installed addObject:name];
     }
+    BBObservePlayerPath(installed);
     installedObservers = [installed copy];
 }
 
@@ -314,6 +358,10 @@ static NSData *BBProcessPart(NSData *part) {
 }
 
 static void BBHookedDidReceiveData(id self, SEL cmd, id arg) {
+    @synchronized ([NSDate class]) {
+        if (collecting) receiveCalls++;
+    }
+    NSUInteger partsInCall = 0, policiesInCall = 0;
     void (*receive)(id, SEL, id) = (void (*)(id, SEL, id))BBOrigDidReceiveData;
     @synchronized (self) {
         NSData *tail = objc_getAssociatedObject(self, &BBAssocPendingKey);
@@ -336,6 +384,8 @@ static void BBHookedDidReceiveData(id self, SEL cmd, id arg) {
             while (offset < input.length) {
                 size_t size = bb_ump_part_total_length(bytes + offset, input.length - offset);
                 if (!size) break;
+                partsInCall++;
+                if (bytes[offset] == 35) policiesInCall++;
                 if (bytes[offset] == 20 || bytes[offset] == 35) {
                     NSData *part = [input subdataWithRange:NSMakeRange(offset, size)];
                     NSData *result = BBProcessPart(part);
@@ -364,6 +414,12 @@ static void BBHookedDidReceiveData(id self, SEL cmd, id arg) {
             objc_setAssociatedObject(self, &BBAssocPendingKey, NSNull.null, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             if (tail.length) receive(self, cmd, BBDispatchBytes(tail));
             forward = arg;
+        }
+        @synchronized ([NSDate class]) {
+            if (collecting) {
+                completeParts += partsInCall;
+                policyParts += policiesInCall;
+            }
         }
         if (forward) receive(self, cmd, forward);
     }
