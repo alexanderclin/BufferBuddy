@@ -207,14 +207,14 @@ static void BBRecordServerABR(BOOL enabled) {
     }
 }
 
-static void BBRecordSample(NSString *name, double value, BOOL flag) {
+static void BBRecordSample(NSString *name, NSString *(^message)(void)) {
     @synchronized ([NSDate class]) {
         if (!collecting) return;
         double now = NSProcessInfo.processInfo.systemUptime;
         NSNumber *last = lastSampleTimes[name];
         if (last && now - last.doubleValue < 1.0) return;
         lastSampleTimes[name] = @(now);
-        BBRecord([NSString stringWithFormat:@"%@ evaluate returned %.6g, flag=%d (raw)", name, value, flag]);
+        BBRecord(message());
     }
 }
 
@@ -235,13 +235,73 @@ static void BBObservePolicyEvaluations(NSMutableArray *installed) {
         IMP original = method_getImplementation(method);
         IMP observer = imp_implementationWithBlock(^BBReadaheadResult(id receiver) {
             BBReadaheadResult result = ((BBReadaheadResult (*)(id, SEL))original)(receiver, sel);
-            BBRecordSample(name, result.value, result.flag);
+            BBRecordSample(name, ^NSString *{
+                return [NSString stringWithFormat:@"%@ evaluate returned %.6g, flag=%d (raw)", name, result.value, result.flag];
+            });
             return result;
         });
         if (!class_addMethod(cls, sel, observer, method_getTypeEncoding(method)))
             method_setImplementation(method, observer);
         [installed addObject:[name stringByAppendingString:@" evaluate"]];
     }
+}
+
+static void BBObservePlatypusLoader(NSMutableArray *installed) {
+    Class cls = NSClassFromString(@"MLPlatypusABRLoader");
+    for (NSString *name in @[@"continueLoading", @"playbackControllerCallbacksGetAbrState:", @"onChunkStartLoading:"]) {
+        SEL sel = NSSelectorFromString(name);
+        Method method = class_getInstanceMethod(cls, sel);
+        if (!method) continue;
+        NSMethodSignature *signature = [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(method)];
+        if (strcmp(signature.methodReturnType, @encode(void))) continue;
+        NSString *label = [@"MLPlatypusABRLoader " stringByAppendingString:name];
+        IMP original = method_getImplementation(method);
+        IMP observer = NULL;
+        if (sel == @selector(continueLoading) && signature.numberOfArguments == 2) {
+            observer = imp_implementationWithBlock(^(id receiver) {
+                BBRecordSample(label, ^NSString *{ return label; });
+                ((void (*)(id, SEL))original)(receiver, sel);
+            });
+        } else if (signature.numberOfArguments == 3) {
+            const char *argType = [signature getArgumentTypeAtIndex:2];
+            if (sel == @selector(playbackControllerCallbacksGetAbrState:) && !strcmp(argType, "^v")) {
+                observer = imp_implementationWithBlock(^(id receiver, void *state) {
+                    BBRecordSample(label, ^NSString *{ return label; });
+                    ((void (*)(id, SEL, void *))original)(receiver, sel, state);
+                });
+            } else if (sel == @selector(onChunkStartLoading:) && !strcmp(argType, "@")) {
+                observer = imp_implementationWithBlock(^(id receiver, id chunk) {
+                    BBRecordSample(label, ^NSString *{ return label; });
+                    ((void (*)(id, SEL, id))original)(receiver, sel, chunk);
+                });
+            }
+        }
+        if (!observer) continue;
+        if (!class_addMethod(cls, sel, observer, method_getTypeEncoding(method)))
+            method_setImplementation(method, observer);
+        [installed addObject:label];
+    }
+}
+
+static void BBObserveBufferedMediaTime(NSMutableArray *installed) {
+    Class cls = NSClassFromString(@"MLHAMPlayerItem");
+    SEL sel = @selector(bufferedMediaTime);
+    Method method = class_getInstanceMethod(cls, sel);
+    if (!method) return;
+    NSMethodSignature *signature = [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(method)];
+    if (signature.numberOfArguments != 2 || strcmp(signature.methodReturnType, @encode(double))) return;
+    IMP original = method_getImplementation(method);
+    NSString *label = @"MLHAMPlayerItem bufferedMediaTime";
+    IMP observer = imp_implementationWithBlock(^double(id receiver) {
+        double value = ((double (*)(id, SEL))original)(receiver, sel);
+        BBRecordSample(label, ^NSString *{
+            return [NSString stringWithFormat:@"%@ %.6g (raw)", label, value];
+        });
+        return value;
+    });
+    if (!class_addMethod(cls, sel, observer, method_getTypeEncoding(method)))
+        method_setImplementation(method, observer);
+    [installed addObject:label];
 }
 
 static void BBObservePlayerPath(NSMutableArray *installed) {
@@ -305,6 +365,8 @@ static void BBObserveReadahead(void) {
     }
     BBObservePlayerPath(installed);
     BBObservePolicyEvaluations(installed);
+    BBObservePlatypusLoader(installed);
+    BBObserveBufferedMediaTime(installed);
     installedObservers = [installed copy];
 }
 
