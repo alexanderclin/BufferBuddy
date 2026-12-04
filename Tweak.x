@@ -149,6 +149,64 @@ static IMP BBOrigDidReceiveData = NULL;
 static IMP BBOrigDidCompleteWithError = NULL;
 static NSString *BBLastPolicy;
 static BOOL BBHookInstalled;
+static NSMutableArray<NSString *> *trace;
+static BOOL collecting;
+static double traceStart;
+static NSArray *installedObservers;
+
+void BBCollect(BOOL enabled) {
+    @synchronized ([NSDate class]) {
+        if (enabled) {
+            trace = [NSMutableArray array];
+            traceStart = NSProcessInfo.processInfo.systemUptime;
+            [trace addObject:[NSString stringWithFormat:@"BufferBuddy | YouTube %@ | policy hook %@ | readahead observers %@",
+                [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"],
+                BBHookInstalled ? @"active" : @"unavailable", [installedObservers componentsJoinedByString:@", "]]];
+        }
+        collecting = enabled;
+    }
+}
+
+BOOL BBCollecting(void) {
+    @synchronized ([NSDate class]) { return collecting; }
+}
+
+NSString *BBLogSnapshot(void) {
+    @synchronized ([NSDate class]) { return [trace componentsJoinedByString:@"\n"]; }
+}
+
+static void BBRecord(NSString *event) {
+    @synchronized ([NSDate class]) {
+        if (!collecting) return;
+        if (trace.count >= 2001) [trace removeObjectAtIndex:1];
+        [trace addObject:[NSString stringWithFormat:@"+%.3fs %@", NSProcessInfo.processInfo.systemUptime - traceStart, event]];
+    }
+}
+
+static void BBObserveReadahead(void) {
+    NSMutableArray *installed = [NSMutableArray array];
+    NSDictionary *selectors = @{@"MLABRPolicy": @"setReadaheadCap:",
+        @"MLServerReadaheadPolicy": @"setPreferredTargetReadahead:",
+        @"HAMDynamicReadaheadPolicy": @"setPreferredTargetReadahead:",
+        @"MLHAMPlayerItem": @"setPreferredMaxReadahead:"};
+    for (NSString *name in selectors) {
+        SEL sel = NSSelectorFromString(selectors[name]);
+        Class cls = NSClassFromString(name);
+        Method m = class_getInstanceMethod(cls, sel);
+        if (!m) continue;
+        NSMethodSignature *sig = [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(m)];
+        if (sig.numberOfArguments != 3 || strcmp(sig.methodReturnType, "v") ||
+            strcmp([sig getArgumentTypeAtIndex:2], "d")) continue;
+        IMP previous = method_getImplementation(m);
+        IMP observer = imp_implementationWithBlock(^(id receiver, double value) {
+            if (BBCollecting()) BBRecord([NSString stringWithFormat:@"%@ %@ %.6g (raw)", name, NSStringFromSelector(sel), value]);
+            ((void (*)(id, SEL, double))previous)(receiver, sel, value);
+        });
+        if (!class_addMethod(cls, sel, observer, method_getTypeEncoding(m))) method_setImplementation(m, observer);
+        [installed addObject:name];
+    }
+    installedObservers = [installed copy];
+}
 
 NSString *BBPolicyStatus(void) {
     @synchronized ([NSUserDefaults class]) {
@@ -351,4 +409,5 @@ extern void BBInstallSettings(void);
         });
     }
     BBInstallHooks();
+    BBObserveReadahead();
 }
