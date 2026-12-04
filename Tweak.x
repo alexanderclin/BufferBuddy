@@ -154,16 +154,23 @@ static BOOL collecting;
 static double traceStart;
 static NSArray *installedObservers;
 static NSUInteger receiveCalls, completeParts, policyParts;
+static NSMutableDictionary<NSString *, NSNumber *> *lastSampleTimes;
+static NSString *lastServerABR;
 
 void BBCollect(BOOL enabled) {
     @synchronized ([NSDate class]) {
         if (enabled) {
             trace = [NSMutableArray array];
+            lastSampleTimes = [NSMutableDictionary dictionary];
+            lastServerABR = nil;
             receiveCalls = completeParts = policyParts = 0;
             traceStart = NSProcessInfo.processInfo.systemUptime;
-            [trace addObject:[NSString stringWithFormat:@"BufferBuddy | YouTube %@ | policy hook %@ | observers %@",
+            bb_settings_t settings = BBSettingsFromPrefs();
+            [trace addObject:[NSString stringWithFormat:@"BufferBuddy | YouTube %@ | policy hook %@ | observers %@\nEnabled: %@ | Target: %lld ms | Budget preference: %lld MiB (0 = automatic)",
                 [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"],
-                BBHookInstalled ? @"active" : @"unavailable", [installedObservers componentsJoinedByString:@", "]]];
+                BBHookInstalled ? @"active" : @"unavailable", [installedObservers componentsJoinedByString:@", "],
+                settings.enabled ? @"YES" : @"NO", (long long)settings.target_ms,
+                (long long)(settings.cap_bytes / (1024 * 1024))]];
         }
         collecting = enabled;
     }
@@ -187,6 +194,53 @@ static void BBRecord(NSString *event) {
         if (!collecting) return;
         if (trace.count >= 2001) [trace removeObjectAtIndex:1];
         [trace addObject:[NSString stringWithFormat:@"+%.3fs %@", NSProcessInfo.processInfo.systemUptime - traceStart, event]];
+    }
+}
+
+static void BBRecordServerABR(BOOL enabled) {
+    @synchronized ([NSDate class]) {
+        if (!collecting) return;
+        NSString *value = enabled ? @"YES" : @"NO";
+        if ([lastServerABR isEqualToString:value]) return;
+        lastServerABR = value;
+        BBRecord([NSString stringWithFormat:@"MLHAMPlayerItem usingServerABR = %@", value]);
+    }
+}
+
+static void BBRecordSample(NSString *name, double value, BOOL flag) {
+    @synchronized ([NSDate class]) {
+        if (!collecting) return;
+        double now = NSProcessInfo.processInfo.systemUptime;
+        NSNumber *last = lastSampleTimes[name];
+        if (last && now - last.doubleValue < 1.0) return;
+        lastSampleTimes[name] = @(now);
+        BBRecord([NSString stringWithFormat:@"%@ evaluate returned %.6g, flag=%d (raw)", name, value, flag]);
+    }
+}
+
+typedef struct HAMReadaheadPolicyResult {
+    double value;
+    BOOL flag;
+} BBReadaheadResult;
+
+static void BBObservePolicyEvaluations(NSMutableArray *installed) {
+    for (NSString *name in @[@"MLServerReadaheadPolicy", @"HAMDynamicReadaheadPolicy"]) {
+        Class cls = NSClassFromString(name);
+        SEL sel = @selector(evaluate);
+        Method method = class_getInstanceMethod(cls, sel);
+        if (!method) continue;
+        NSMethodSignature *signature = [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(method)];
+        if (signature.numberOfArguments != 2 || strcmp(signature.methodReturnType, @encode(BBReadaheadResult)))
+            continue;
+        IMP original = method_getImplementation(method);
+        IMP observer = imp_implementationWithBlock(^BBReadaheadResult(id receiver) {
+            BBReadaheadResult result = ((BBReadaheadResult (*)(id, SEL))original)(receiver, sel);
+            BBRecordSample(name, result.value, result.flag);
+            return result;
+        });
+        if (!class_addMethod(cls, sel, observer, method_getTypeEncoding(method)))
+            method_setImplementation(method, observer);
+        [installed addObject:[name stringByAppendingString:@" evaluate"]];
     }
 }
 
@@ -215,7 +269,8 @@ static void BBObservePlayerPath(NSMutableArray *installed) {
             if (strcmp(signature.methodReturnType, @encode(BOOL))) continue;
             observer = imp_implementationWithBlock(^BOOL(id receiver) {
                 BOOL result = ((BOOL (*)(id, SEL))original)(receiver, sel);
-                if (BBCollecting()) BBRecord([NSString stringWithFormat:@"%@ %@ = %@",
+                if ([name isEqualToString:@"MLHAMPlayerItem"]) BBRecordServerABR(result);
+                else if (BBCollecting()) BBRecord([NSString stringWithFormat:@"%@ %@ = %@",
                     name, NSStringFromSelector(sel), result ? @"YES" : @"NO"]);
                 return result;
             });
@@ -249,6 +304,7 @@ static void BBObserveReadahead(void) {
         [installed addObject:name];
     }
     BBObservePlayerPath(installed);
+    BBObservePolicyEvaluations(installed);
     installedObservers = [installed copy];
 }
 
@@ -348,10 +404,12 @@ static NSData *BBProcessPart(NSData *part) {
         BBPolicyTargets(payload, length, &beforeA, &beforeV);
         if (BBPartSplit(output, &type, &payload, &length)) {
             BBPolicyTargets(payload, length, &afterA, &afterV);
+            NSString *audio = [NSString stringWithFormat:@"Audio %@ → %@", BBTargetText(beforeA), BBTargetText(afterA)];
+            NSString *video = [NSString stringWithFormat:@"Video %@ → %@", BBTargetText(beforeV), BBTargetText(afterV)];
             @synchronized ([NSUserDefaults class]) {
-                BBLastPolicy = [NSString stringWithFormat:@"Audio %@ → %@\nVideo %@ → %@",
-                    BBTargetText(beforeA), BBTargetText(afterA), BBTargetText(beforeV), BBTargetText(afterV)];
+                BBLastPolicy = [NSString stringWithFormat:@"%@\n%@", audio, video];
             }
+            BBRecord([NSString stringWithFormat:@"UMP policy | %@ | %@", audio, video]);
         }
     }
     return output;
