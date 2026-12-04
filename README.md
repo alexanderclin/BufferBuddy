@@ -1,19 +1,26 @@
 # BufferBuddy
 
 An iOS tweak for the YouTube app: keep a rolling buffer ahead of the
-playhead — 5 minutes by default — so dead zones (subway tunnels,
+playhead so dead zones (subway tunnels,
 flaky Wi-Fi) play from banked video instead of stalling. It does this
 on the SABR path, with no client spoofing: each media response carries
 a `NextRequestPolicy` telling the player how far ahead to buffer, and
-BufferBuddy raises that target to a floor, capped by a bitrate-aware
-byte limit so high-bitrate video can't blow up the app's memory.
+BufferBuddy can raise that target within an estimated media budget based on bitrate.
 
 ## Settings and playback verification
 
-Open **YouTube → Settings → General → BufferBuddy**. Enable the tweak, choose
-a target (60–900 seconds) and select an estimated media budget. Automatic
-uses 100 MiB. The budget limits the target using observed bitrates. Actual
-player memory usage and buffered duration depend on YouTube.
+Open **YouTube → Settings → General → BufferBuddy** and select a playback buffer preset.
+
+| Preset | Requested buffer ahead | Estimated media budget |
+| --- | --- | --- |
+| Default | YouTube's original target | YouTube's own limits |
+| Low | 90 seconds | 64 MiB |
+| Medium | 180 seconds | 100 MiB |
+| Maximum | 300 seconds | 128 MiB |
+| Custom | 60–900 seconds | Automatic (100 MiB) or 64–512 MiB |
+
+The budget limits how much BufferBuddy can raise YouTube's target once bitrate
+is known. YouTube decides how much media it actually loads and retains.
 
 On YouTube 21.02.3 and iOS 27.2.1, Probe 2 saw a 74-byte callback beginning
 with `23 48 08 e0 d4 03 10 e0 d4 03`. This identifies UMP part 35 with
@@ -22,9 +29,9 @@ complete policies on this callback, including policies split across callbacks.
 
 To check a build on your device:
 
-1. Disable BufferBuddy and play a long, regular video at a fixed quality.
+1. Select Default and play a long, regular video at a fixed quality.
    Record **Stats for nerds → Buffer health** after one minute of playback.
-2. Enable BufferBuddy, choose 300 seconds, and repeat from the same starting
+2. Select Maximum and repeat from the same starting
    point with the same quality and network on a fresh playback session.
 3. Reopen BufferBuddy. **Last policy this session** shows the latest incoming
    and outgoing audio and video targets. A change from 60,000 to 300,000 ms

@@ -229,15 +229,17 @@ static void test_byte_cap_binds(void) {
     read_policy(payload, plen, &audio, &video);
     CHECK_EQ(video, 26214); /* 100 MiB / 4000 B/ms; byte cap wins over the 300 s floor */
     CHECK_EQ(audio, 26214);
-    /* Server above the cap is lowered to the cap. */
+    /* Leave the server's targets intact when the budget cannot fit them. */
     free(out);
-    tbuf_t pol2 = make_policy(600000, 600000, 0);
+    tbuf_t pol2 = make_policy(600000, 60000, 0);
     tbuf_t in2 = {0};
     tb_part(&in2, 35, pol2.data, pol2.len);
     run_process(&st, &cfg, &in2, 2000, &out, &out_len, &changed);
     CHECK(find_part(out, out_len, 35, &payload, &plen));
     read_policy(payload, plen, &audio, &video);
-    CHECK_EQ(video, 26214);
+    CHECK_EQ(audio, 600000);
+    CHECK_EQ(video, 60000);
+    CHECK_EQ(changed, 0);
     free(out); free(hdr.data); free(pol.data); free(pol2.data); free(in.data); free(in2.data);
 }
 
@@ -260,11 +262,11 @@ static void test_unknown_bitrate_allows_floor(void) {
 static void test_min_floor_and_expiration(void) {
     bb_state_t st; bb_state_init(&st);
     /* Tiny cap: ceiling clamps to the 10 s minimum. */
-    bb_settings_t cfg = settings_for(3000, 4000);
+    bb_settings_t cfg = settings_for(30000, 4000);
     tbuf_t hdr = make_media_header(137, 2000, 8000000);
     tbuf_t in = {0};
     tb_part(&in, 20, hdr.data, hdr.len);
-    tbuf_t pol = make_policy(50000, 50000, 0);
+    tbuf_t pol = make_policy(5000, 5000, 0);
     tb_part(&in, 35, pol.data, pol.len);
     uint8_t *out = NULL; size_t out_len = 0; int changed = 0;
     run_process(&st, &cfg, &in, 1000, &out, &out_len, &changed);

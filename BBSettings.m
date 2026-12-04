@@ -1,5 +1,6 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+#import "BBPreferences.h"
 
 extern NSString *BBPolicyStatus(void);
 extern BOOL BBCollecting(void);
@@ -28,37 +29,49 @@ extern NSString *BBLogSnapshot(void);
     self.title = @"BufferBuddy";
 }
 
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 5; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    return BBSelectedPreset() == BBPresetCustom ? 5 : 3;
+}
+
+- (NSInteger)settingsSectionForDisplaySection:(NSInteger)section {
+    return section == 0 || BBSelectedPreset() == BBPresetCustom ? section : section + 2;
+}
 
 - (NSArray<NSNumber *> *)choicesForSection:(NSInteger)section {
-    return section == 1 ? @[@60, @120, @300, @600, @900] : @[@0, @64, @128, @256, @512];
+    return section == 1 ? @[@60, @90, @120, @180, @300, @600, @900] : @[@0, @64, @128, @256, @512];
 }
 
 - (NSString *)keyForSection:(NSInteger)section {
-    return section == 1 ? @"BBTargetSeconds" : @"BBMemoryCapMB";
+    return section == 1 ? BBTargetSecondsKey : BBMemoryCapMBKey;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    section = [self settingsSectionForDisplaySection:section];
+    if (section == 0) return BBPresetCount;
     if (section == 4) return 2;
     return section == 1 || section == 2 ? [self choicesForSection:section].count : 1;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    return @[@"Playback", @"Target buffer", @"Estimated media budget", @"Last policy this session", @"Playback diagnostics"][section];
+    return @[@"Playback buffer", @"Requested buffer ahead", @"Estimated media budget", @"Last policy this session", @"Playback diagnostics"][
+        [self settingsSectionForDisplaySection:section]];
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)path {
-    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    NSInteger section = [self settingsSectionForDisplaySection:path.section];
+    UITableViewCellStyle style = section == 0 ? UITableViewCellStyleSubtitle : UITableViewCellStyleDefault;
+    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:style reuseIdentifier:nil];
     NSUserDefaults *prefs = NSUserDefaults.standardUserDefaults;
-    if (path.section == 0) {
-        UISwitch *toggle = [UISwitch new];
-        toggle.on = [prefs boolForKey:@"BBEnabled"];
-        toggle.accessibilityLabel = @"Enable BufferBuddy";
-        [toggle addTarget:self action:@selector(toggleEnabled:) forControlEvents:UIControlEventValueChanged];
-        cell.accessoryView = toggle;
-        cell.textLabel.text = @"Enable BufferBuddy";
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
-    } else if (path.section == 4) {
+    if (section == 0) {
+        cell.textLabel.text = @[@"Default", @"Low", @"Medium", @"Maximum", @"Custom"][path.row];
+        if (path.row == BBPresetDefault) cell.detailTextLabel.text = @"Use YouTube’s own buffer policy";
+        else if (path.row != BBPresetCustom) {
+            BBBufferLimits limits = BBPresetLimits[path.row];
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"%ld seconds · %ld MiB",
+                (long)limits.seconds, (long)limits.budgetMiB];
+        }
+        if (path.row == BBSelectedPreset()) cell.accessoryType = UITableViewCellAccessoryCheckmark;
+    } else if (section == 4) {
         if (path.row == 0) {
             UISwitch *toggle = [UISwitch new];
             toggle.on = BBCollecting();
@@ -72,15 +85,15 @@ extern NSString *BBLogSnapshot(void);
             cell.userInteractionEnabled = BBLogSnapshot().length > 0;
             cell.textLabel.enabled = cell.userInteractionEnabled;
         }
-    } else if (path.section == 3) {
+    } else if (section == 3) {
         cell.textLabel.text = BBPolicyStatus();
         cell.textLabel.numberOfLines = 0;
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
     } else {
-        NSNumber *value = [self choicesForSection:path.section][path.row];
-        cell.textLabel.text = path.section == 1 ? [NSString stringWithFormat:@"%@ seconds", value] :
+        NSNumber *value = [self choicesForSection:section][path.row];
+        cell.textLabel.text = section == 1 ? [NSString stringWithFormat:@"%@ seconds", value] :
             (value.integerValue ? [NSString stringWithFormat:@"%@ MiB", value] : @"Automatic (100 MiB)");
-        if (value.integerValue == [prefs integerForKey:[self keyForSection:path.section]])
+        if (value.integerValue == [prefs integerForKey:[self keyForSection:section]])
             cell.accessoryType = UITableViewCellAccessoryCheckmark;
     }
     return cell;
@@ -91,13 +104,15 @@ extern NSString *BBLogSnapshot(void);
     [self.tableView reloadData];
 }
 
-- (void)toggleEnabled:(UISwitch *)sender {
-    [NSUserDefaults.standardUserDefaults setBool:sender.on forKey:@"BBEnabled"];
-}
-
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)path {
     [tableView deselectRowAtIndexPath:path animated:YES];
-    if (path.section == 4 && path.row == 1) {
+    NSInteger section = [self settingsSectionForDisplaySection:path.section];
+    if (section == 0) {
+        [NSUserDefaults.standardUserDefaults setInteger:path.row forKey:BBPresetKey];
+        [tableView reloadData];
+        return;
+    }
+    if (section == 4 && path.row == 1) {
         NSString *log = BBLogSnapshot();
         if (!log.length) return;
         NSString *file = [NSString stringWithFormat:@"BufferBuddy-%@.txt", NSUUID.UUID.UUIDString];
@@ -113,9 +128,9 @@ extern NSString *BBLogSnapshot(void);
         [self presentViewController:sheet animated:YES completion:nil];
         return;
     }
-    if (path.section != 1 && path.section != 2) return;
-    [NSUserDefaults.standardUserDefaults setObject:[self choicesForSection:path.section][path.row]
-                                           forKey:[self keyForSection:path.section]];
+    if (section != 1 && section != 2) return;
+    [NSUserDefaults.standardUserDefaults setObject:[self choicesForSection:section][path.row]
+                                           forKey:[self keyForSection:section]];
     [tableView reloadData];
 }
 @end

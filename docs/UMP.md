@@ -82,8 +82,9 @@ lower a server target).
 Effective target for each policy part:
 
 ```
-effective = max(server_target, floor)
-if bitrate known: effective = min(effective, ceiling)
+requested = floor
+if bitrate known: requested = min(requested, ceiling)
+effective = max(server_target, requested)
 ```
 
 ## Why raising needs a rebuild (not Morphe's in-place edit)

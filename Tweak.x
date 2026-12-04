@@ -6,19 +6,42 @@
 #import <os/lock.h>
 
 #import "BBPolicyEngine.h"
+#import "BBPreferences.h"
 
 /* ------------------------------------------------------------------ */
 /* Preferences (NSUserDefaults, keys shared with prefs/Root.plist)    */
 /* ------------------------------------------------------------------ */
 
 static NSString *const BBEnabledKey = @"BBEnabled";
-static NSString *const BBTargetSecondsKey = @"BBTargetSeconds";
-static NSString *const BBMemoryCapMBKey = @"BBMemoryCapMB";
+NSString *const BBPresetKey = @"BBPlaybackBufferPreset";
+NSString *const BBTargetSecondsKey = @"BBTargetSeconds";
+NSString *const BBMemoryCapMBKey = @"BBMemoryCapMB";
 static NSString *const BBProbeEnabledKey = @"BBProbeEnabled";
 
+const BBBufferLimits BBPresetLimits[BBPresetCount] = {
+    [BBPresetLow] = {90, 64},
+    [BBPresetMedium] = {180, 100},
+    [BBPresetMaximum] = {300, 128},
+};
+
+BBPlaybackBufferPreset BBSelectedPreset(void) {
+    NSInteger preset = [NSUserDefaults.standardUserDefaults integerForKey:BBPresetKey];
+    return preset >= BBPresetDefault && preset < BBPresetCount ? preset : BBPresetDefault;
+}
+
 static void BBRegisterDefaults(void) {
-    [[NSUserDefaults standardUserDefaults] registerDefaults:@{
-        BBEnabledKey: @YES,
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSDictionary *stored = [defaults persistentDomainForName:NSBundle.mainBundle.bundleIdentifier];
+    if (!stored[BBPresetKey]) {
+        NSNumber *legacyEnabled = stored[BBEnabledKey];
+        BOOL hasLegacySettings = legacyEnabled || stored[BBTargetSecondsKey] || stored[BBMemoryCapMBKey];
+        if (hasLegacySettings) {
+            BBPlaybackBufferPreset migrated = legacyEnabled && !legacyEnabled.boolValue ? BBPresetDefault : BBPresetCustom;
+            [defaults setInteger:migrated forKey:BBPresetKey];
+        }
+    }
+    [defaults registerDefaults:@{
+        BBPresetKey: @(BBPresetDefault),
         BBTargetSecondsKey: @300,
         BBMemoryCapMBKey: @0, /* 0 = Auto (100 MiB) */
         BBProbeEnabledKey: @NO,
@@ -27,14 +50,18 @@ static void BBRegisterDefaults(void) {
 
 static bb_settings_t BBSettingsFromPrefs(void) {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    bb_settings_t settings;
-    memset(&settings, 0, sizeof(settings));
-    settings.enabled = [defaults boolForKey:BBEnabledKey];
-    settings.target_ms = (int64_t)[defaults integerForKey:BBTargetSecondsKey] * 1000;
-    if (settings.target_ms <= 0) settings.target_ms = 300000;
-    NSInteger capMB = [defaults integerForKey:BBMemoryCapMBKey];
-    settings.cap_bytes = capMB > 0 ? capMB * 1024 * 1024 : 0;
-    return settings;
+    BBPlaybackBufferPreset preset = BBSelectedPreset();
+    BBBufferLimits limits = BBPresetLimits[preset];
+    if (preset == BBPresetCustom) {
+        limits.seconds = [defaults integerForKey:BBTargetSecondsKey];
+        if (limits.seconds <= 0) limits.seconds = BBPresetLimits[BBPresetMaximum].seconds;
+        limits.budgetMiB = [defaults integerForKey:BBMemoryCapMBKey];
+    }
+    return (bb_settings_t){
+        .enabled = preset != BBPresetDefault,
+        .target_ms = (int64_t)limits.seconds * 1000,
+        .cap_bytes = limits.budgetMiB > 0 ? (int64_t)limits.budgetMiB * 1024 * 1024 : 0,
+    };
 }
 
 /* ------------------------------------------------------------------ */

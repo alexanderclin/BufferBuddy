@@ -2,11 +2,9 @@
  * BBPolicyEngine.h — BufferBuddy's SABR policy engine (pure C, no iOS APIs).
  *
  * The engine rewrites the NextRequestPolicy (UMP part 35) of SABR media
- * responses: it raises the server's readahead targets up to a floor, and
- * lowers them to a bitrate-aware byte cap. It never lowers a target below
- * the floor except when the byte cap binds, and it never touches a response
- * it cannot parse: unparseable input is returned unchanged (fail-open, so
- * playback can never break because of this engine).
+ * responses: it raises the server's readahead targets toward the selected
+ * duration as the estimated byte budget allows. It preserves the original
+ * when it is higher or when parsing fails.
  *
  * Design notes (see docs/UMP.md):
  *  - UMP framing and the media-header bitrate tracking are a port of
@@ -76,10 +74,9 @@ int bb_process_ump(bb_state_t *state, const bb_settings_t *settings,
                    const uint8_t *in, size_t in_len, uint64_t now_ms,
                    uint8_t **out, size_t *out_len, int *changed);
 
-/* The effective readahead for one server target, given the current bitrate
- * state. Exposed for tests. effective = max(server, floor), then capped
- * by the byte-cap limit once a bitrate has been observed (no cap applies
- * before that: an unknown bitrate must never lower a server target). */
+/* The effective readahead for one server target. Exposed for tests.
+ * Cap the selected duration once a bitrate is known, then use the greater
+ * of that duration and the server's original target. */
 int64_t bb_effective_readahead_ms(bb_state_t *state,
                                   const bb_settings_t *settings,
                                   int64_t server_ms, uint64_t now_ms);

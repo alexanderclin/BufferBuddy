@@ -9,6 +9,7 @@ on:
       - 'Tweak.x'
       - 'BBSettings.m'
       - 'BBPolicyEngine.*'
+      - 'BBPreferences.h'
       - 'Makefile'
       - 'control'
       - 'BufferBuddy.plist'
